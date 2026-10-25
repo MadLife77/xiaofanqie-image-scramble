@@ -37,7 +37,7 @@
 
 ## 使用方法（图形界面）
 
-1. 双击 `dist/fqt.exe` 启动。
+1. 双击 `dist/xiaofanqie.exe` 启动。
 2. 点击「添加图片」多选图片；也可以点缩略图栏末尾的 `+`，或直接把图片文件拖进窗口。
 3. 在「模式」下拉框选择混淆模式；除空间曲线混淆外，在「密钥」框填写密钥。
 4. 点击「混淆」「解混淆」「还原」等按钮；要处理全部图片就点下方对应的「全部」按钮。
@@ -47,7 +47,7 @@
 ## 命令行用法
 
 ```text
-fqt.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]
+xiaofanqie.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]
 ```
 
 | 参数 | 说明 |
@@ -63,16 +63,16 @@ fqt.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]
 
 ```bat
 :: 空间曲线混淆 -> 解混淆
-fqt.exe photo.png scrambled.png gilbert
-fqt.exe scrambled.png restored.png gilbert 0.666 0.666 1
+xiaofanqie.exe photo.png scrambled.png gilbert
+xiaofanqie.exe scrambled.png restored.png gilbert 0.666 0.666 1
 
 :: 方块混淆（密钥 0.666）
-fqt.exe photo.png b_out.png b 0.666 0.666
-fqt.exe b_out.png b_restored.png b 0.666 0.666 1
+xiaofanqie.exe photo.png b_out.png b 0.666 0.666
+xiaofanqie.exe b_out.png b_restored.png b 0.666 0.666 1
 
 :: PE2 模式
-fqt.exe photo.png pe2_out.png pe2 0.666 0.666
-fqt.exe pe2_out.png pe2_back.png pe2 0.666 0.666 1
+xiaofanqie.exe photo.png pe2_out.png pe2 0.666 0.666
+xiaofanqie.exe pe2_out.png pe2_back.png pe2 0.666 0.666 1
 ```
 
 > 说明：命令行模式只处理单张图片，输出恒为 PNG（无损），因此「混淆 → 解混淆」逐像素完全一致；图形界面的空间曲线混淆按参考实现保存为 JPG，属于有损压缩。
@@ -87,7 +87,7 @@ tools\w64\w64devkit\bin\windres.exe src\app.rc -O coff -o src\app.res
 
 :: 2. 编译主程序
 tools\w64\w64devkit\bin\gcc.exe -O2 -municode -mwindows -static ^
-    -o dist\fqt.exe src\fqt.c src\app.res ^
+    -o dist\xiaofanqie.exe src\fqt.c src\app.res ^
     -lgdi32 -luser32 -lcomdlg32 -lshell32 -lole32 -lm -I src
 ```
 
@@ -101,7 +101,7 @@ src\mkico.exe src\icon.jpg src\app.ico
 
 ```text
 ├─ dist/
-│  └─ fqt.exe            编译产物（可直接运行）
+│  └─ xiaofanqie.exe     编译产物（可直接运行）
 ├─ docs/
 │  ├─ screenshot.png     主界面截图
 │  └─ about.png          「帮助 / 关于」弹窗截图

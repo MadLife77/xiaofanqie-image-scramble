@@ -1037,7 +1037,7 @@ static void show_about(HWND hwnd)
         L"PE1/PE2 模式的密钥须为 0~1 之间的小数\n"
         L"7. 右上角「线程」可选择处理图片时使用的线程数（全部/一半/单线程），"
         L"批量处理多张图片时生效\n"
-        L"8. 命令行用法: fqt.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]\n\n"
+        L"8. 命令行用法: xiaofanqie.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]\n\n"
         L"算法来自于网络，仅限于技术学习使用",
         L"帮助", MB_ICONINFORMATION | MB_OK);
 }
@@ -2207,7 +2207,7 @@ static void con_write(const wchar_t *s)
 
 static int cli_main(int argc, wchar_t **argv)
 {
-    /* fqt.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]
+    /* xiaofanqie.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]
        与 GUI 一致: 密钥默认 0.666; 参数省略时若密钥是合法小数则用作参数 */
     int mode = -1, reverse = 0, i, ow = 0, oh = 0;
     unsigned char key[2048];
@@ -2225,7 +2225,7 @@ static int cli_main(int argc, wchar_t **argv)
     else if (_wcsicmp(argv[3], L"pe2") == 0) mode = 5;
     if (mode < 0) {
         const wchar_t *u = L"模式必须是 gilbert | b | c | c2 | pe1 | pe2\n"
-                           L"用法: fqt.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]";
+                           L"用法: xiaofanqie.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]";
         if (g_console) { con_write(u); con_write(L"\n"); }
         else MessageBoxW(NULL, u, L"小番茄图片混淆", MB_ICONWARNING | MB_OK);
         return 3;
@@ -2317,7 +2317,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdline, int show)
         ShowWindow(hwnd, show);
         UpdateWindow(hwnd);
 
-        /* 支持 "fqt.exe 图片1 图片2 ..." 直接带图打开 GUI */
+        /* 支持 "xiaofanqie.exe 图片1 图片2 ..." 直接带图打开 GUI */
         if (argv && argc >= 2) {
             PathList pl = { 0, NULL };
             int i;
