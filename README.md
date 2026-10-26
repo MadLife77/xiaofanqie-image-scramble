@@ -8,7 +8,7 @@
 - 支持批量导入最多 2048 张图片，后台线程载入 / 导出，界面全程不卡顿
 - 支持中文路径、拖拽导入、窗口自由缩放
 
-**[⬇ 下载最新版 xiaofanqie.exe](https://github.com/MadLife77/xiaofanqie-image-scramble/releases/latest)**　|　直接运行，无需安装
+**[⬇ 下载最新版 xiaofanqie.exe](https://github.com/MadLife77/xiaofanqie-image-scramble/releases/latest)**　|　直接运行，无需安装，提供三端运行方案，apk，html,exe.
 
 ![主界面](docs/screenshot.png)
 
