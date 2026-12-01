@@ -802,6 +802,12 @@ static HFONT g_font, g_font_title, g_font_small;
 static HBITMAP g_preview_bmp = NULL;
 static int g_preview_k = -1;
 static uint32_t *g_preview_pixptr = NULL;
+/* 预览缩放: 鼠标滚轮以鼠标位置为锚点放大/缩小, 相对适配尺寸 20%~800% */
+static double g_zoom = 1.0;
+static int g_zoom_pan_x = 0, g_zoom_pan_y = 0;   /* 放大时相对预览区的偏移 */
+static int g_zoom_img = -1;                       /* 缩放所属图片下标, 切图时重置 */
+#define ZOOM_MIN 0.2
+#define ZOOM_MAX 8.0
 /* 双缓冲后备缓冲区 (按窗口大小复用) */
 static HDC g_buf_dc = NULL;
 static HBITMAP g_buf_bmp = NULL;
@@ -1375,7 +1381,8 @@ static void show_about(HWND hwnd)
         L"PE1/PE2 模式的密钥须为 0~1 之间的小数\n"
         L"7. 右上角「线程」可选择处理图片时使用的线程数（全部/一半/单线程），"
         L"批量处理多张图片时生效\n"
-        L"8. 命令行用法: xiaofanqie.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]\n\n"
+        L"8. 效果预览：鼠标移到预览区，滚轮上下滚动可放大/缩小（以鼠标位置为中心，20%~800%）\n"
+        L"9. 命令行用法: xiaofanqie.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]\n\n"
         L"算法来自于网络，仅限于技术学习使用",
         L"帮助", MB_ICONINFORMATION | MB_OK);
 }
@@ -1899,38 +1906,80 @@ static HBITMAP get_preview_dib(int k)
     return g_preview_bmp;
 }
 
-/* 把 it 的像素(与白色底混合 alpha)绘制到 area 内居中适应 (使用缓存 DIB) */
+/* 预览外框与内部绘图区 (与 paint_all 保持一致) */
+static void preview_rects(HWND hwnd, RECT *outer, RECT *inner)
+{
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    outer->left = LX(16); outer->top = LY(192);
+    outer->right = cr.right - LX(16); outer->bottom = LY(696);
+    *inner = *outer;
+    InflateRect(inner, -2, -2);
+    if (inner->right <= inner->left || inner->bottom <= inner->top)
+        *inner = *outer;
+}
+
+/* 按适配比例 * g_zoom 计算预览显示尺寸与左上角 (客户区坐标) */
+static void preview_layout(const ImgItem *it, const RECT *area,
+                           int *ox, int *oy, int *dw, int *dh, double *scale)
+{
+    int aw = area->right - area->left;
+    int ah = area->bottom - area->top;
+    double s;
+
+    if (it->w <= 0 || it->h <= 0 || aw <= 0 || ah <= 0) {
+        *dw = *dh = 1;
+        *ox = area->left;
+        *oy = area->top;
+        if (scale) *scale = 1.0;
+        return;
+    }
+    s = (double)aw / it->w;
+    if ((double)ah / it->h < s) s = (double)ah / it->h;
+    if (s > 1.0) s = 1.0;          /* 适配时不超过原始像素 */
+    s *= g_zoom;
+    *dw = (int)(it->w * s); if (*dw < 1) *dw = 1;
+    *dh = (int)(it->h * s); if (*dh < 1) *dh = 1;
+
+    if (*dw <= aw) {
+        *ox = area->left + (aw - *dw) / 2;
+    } else {
+        int px = g_zoom_pan_x;
+        if (px > 0) px = 0;
+        if (px < aw - *dw) px = aw - *dw;
+        *ox = area->left + px;
+    }
+    if (*dh <= ah) {
+        *oy = area->top + (ah - *dh) / 2;
+    } else {
+        int py = g_zoom_pan_y;
+        if (py > 0) py = 0;
+        if (py < ah - *dh) py = ah - *dh;
+        *oy = area->top + py;
+    }
+    if (scale) *scale = s;
+}
+
+/* 把 it 的像素(与白色底混合 alpha)绘制到 area 内, 支持滚轮缩放 */
 static void draw_image_fit(HDC hdc, const ImgItem *it, const RECT *area)
 {
     HBITMAP hb;
     HDC mdc;
     HBITMAP old;
-    int dw, dh;
-    RECT dr;
+    int dw, dh, ox, oy;
 
     hb = get_preview_dib((int)(it - g_imgs));
     if (!hb) return;
 
-    {
-        int aw = area->right - area->left, ah = area->bottom - area->top;
-        double s = (double)aw / it->w;
-        if ((double)ah / it->h < s) s = (double)ah / it->h;
-        if (s > 1.0) s = 1.0;
-        dw = (int)(it->w * s); if (dw < 1) dw = 1;
-        dh = (int)(it->h * s); if (dh < 1) dh = 1;
-        dr.left = area->left + (aw - dw) / 2;
-        dr.top = area->top + (ah - dh) / 2;
-        dr.right = dr.left + dw;
-        dr.bottom = dr.top + dh;
-    }
+    preview_layout(it, area, &ox, &oy, &dw, &dh, NULL);
     mdc = CreateCompatibleDC(hdc);
     old = (HBITMAP)SelectObject(mdc, hb);
     SetStretchBltMode(hdc, HALFTONE);
     SetBrushOrgEx(hdc, 0, 0, NULL);
     if (dw == it->w && dh == it->h)
-        BitBlt(hdc, dr.left, dr.top, dw, dh, mdc, 0, 0, SRCCOPY);
+        BitBlt(hdc, ox, oy, dw, dh, mdc, 0, 0, SRCCOPY);
     else
-        StretchBlt(hdc, dr.left, dr.top, dw, dh, mdc, 0, 0, it->w, it->h, SRCCOPY);
+        StretchBlt(hdc, ox, oy, dw, dh, mdc, 0, 0, it->w, it->h, SRCCOPY);
     SelectObject(mdc, old);
     DeleteDC(mdc);
 }
@@ -1958,6 +2007,13 @@ static void paint_all(HWND hwnd, HDC hdc, const RECT *rcPaint)
     int k;
 
     GetClientRect(hwnd, &cr);
+
+    /* 切换图片时重置预览缩放, 使状态行与预览保持一致 */
+    if (g_cur != g_zoom_img) {
+        g_zoom = 1.0;
+        g_zoom_pan_x = g_zoom_pan_y = 0;
+        g_zoom_img = g_cur;
+    }
 
     /* 复用后备缓冲区 (按窗口大小), 避免每帧 CreateCompatibleBitmap */
     if (!g_buf_dc) { g_buf_dc = CreateCompatibleDC(hdc); g_buf_old = NULL; }
@@ -2057,10 +2113,15 @@ static void paint_all(HWND hwnd, HDC hdc, const RECT *rcPaint)
             wcscpy(line1, L"建议先查看右上角帮助");
         else
             swprintf(line1, 160, L"已选择 %d 张图片", g_count);
-        if (g_cur >= 0)
-            swprintf(line2, 160, L"分辨率: %d x %d | 耗时: %lu ms",
-                     g_imgs[g_cur].w, g_imgs[g_cur].h, (unsigned long)g_last_ms);
-        else
+        if (g_cur >= 0) {
+            if (fabs(g_zoom - 1.0) > 0.005)
+                swprintf(line2, 160, L"分辨率: %d x %d | 耗时: %lu ms | 缩放: %d%%",
+                         g_imgs[g_cur].w, g_imgs[g_cur].h, (unsigned long)g_last_ms,
+                         (int)(g_zoom * 100.0 + 0.5));
+            else
+                swprintf(line2, 160, L"分辨率: %d x %d | 耗时: %lu ms",
+                         g_imgs[g_cur].w, g_imgs[g_cur].h, (unsigned long)g_last_ms);
+        } else
             wcscpy(line2, L"分辨率: --- x --- | 耗时: --- ms");
         SetBkMode(mdc, TRANSPARENT);
         SelectObject(mdc, g_font);
@@ -2110,8 +2171,13 @@ static void paint_all(HWND hwnd, HDC hdc, const RECT *rcPaint)
             DrawTextW(mdc, L"处理中…", -1, &pv, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else if (g_cur >= 0) {
             RECT inner = pv;
+            HRGN clip;
             InflateRect(&inner, -2, -2);
+            clip = CreateRectRgn(inner.left, inner.top, inner.right, inner.bottom);
+            SelectClipRgn(mdc, clip);
             draw_image_fit(mdc, &g_imgs[g_cur], &inner);
+            SelectClipRgn(mdc, NULL);
+            DeleteObject(clip);
         } else {
             SetTextColor(mdc, COL_SUB);
             DrawTextW(mdc, L"暂无图片", -1, &pv, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -2409,6 +2475,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd, &tr, FALSE);
             return 0;
         }
+        /* 点击预览区: 把焦点交回主窗口, 滚轮缩放才稳定 */
+        if (g_cur >= 0 && x >= 16 && x < CLIENT_W - 16 &&
+            y >= 192 && y < 696) {
+            SetFocus(hwnd);
+            return 0;
+        }
         /* 缩略图栏: 按下先记起点, 移动阈值内视为点击, 超过则进入拖动滚动 */
         if (!ui_busy() && g_count > 0 &&
             y >= STRIP_Y && y <= STRIP_Y + THUMB &&
@@ -2450,6 +2522,70 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         break;
+    case WM_MOUSEWHEEL: {
+        /* 预览区滚轮缩放: 以鼠标位置为锚点, 范围 20%~800% */
+        POINT pt;
+        RECT outer, inner;
+        int delta = (int)(short)HIWORD(wp);
+
+        if (g_cur < 0 || ui_busy() || delta == 0) break;
+        pt.x = (int)(short)LOWORD(lp);
+        pt.y = (int)(short)HIWORD(lp);
+        ScreenToClient(hwnd, &pt);
+        preview_rects(hwnd, &outer, &inner);
+        if (!PtInRect(&outer, pt)) break;
+        {
+            ImgItem *it = &g_imgs[g_cur];
+            int aw = inner.right - inner.left, ah = inner.bottom - inner.top;
+            int dw, dh, ox, oy, ndw, ndh;
+            double s, fit, nz, ns, ax, ay, ix, iy, nox, noy;
+
+            if (it->w <= 0 || it->h <= 0 || aw <= 0 || ah <= 0) break;
+            if (g_zoom_img != g_cur) {
+                g_zoom = 1.0;
+                g_zoom_pan_x = g_zoom_pan_y = 0;
+                g_zoom_img = g_cur;
+            }
+            preview_layout(it, &inner, &ox, &oy, &dw, &dh, &s);
+            ax = pt.x - inner.left;
+            ay = pt.y - inner.top;
+            ix = (ax - (ox - inner.left)) / s;
+            iy = (ay - (oy - inner.top)) / s;
+            if (ix < 0) ix = 0;
+            if (ix > it->w) ix = it->w;
+            if (iy < 0) iy = 0;
+            if (iy > it->h) iy = it->h;
+
+            nz = g_zoom * pow(1.25, (double)delta / 120.0);
+            if (nz < ZOOM_MIN) nz = ZOOM_MIN;
+            if (nz > ZOOM_MAX) nz = ZOOM_MAX;
+            if (fabs(nz - g_zoom) < 1e-9) return 0;
+
+            fit = s / g_zoom;
+            g_zoom = nz;
+            ns = fit * nz;
+            ndw = (int)(it->w * ns); if (ndw < 1) ndw = 1;
+            ndh = (int)(it->h * ns); if (ndh < 1) ndh = 1;
+            if (ndw <= aw) {
+                g_zoom_pan_x = (aw - ndw) / 2;
+            } else {
+                nox = ax - ix * ns;
+                if (nox > 0) nox = 0;
+                if (nox < aw - ndw) nox = aw - ndw;
+                g_zoom_pan_x = (int)nox;
+            }
+            if (ndh <= ah) {
+                g_zoom_pan_y = (ah - ndh) / 2;
+            } else {
+                noy = ay - iy * ns;
+                if (noy > 0) noy = 0;
+                if (noy < ah - ndh) noy = ah - ndh;
+                g_zoom_pan_y = (int)noy;
+            }
+            InvalidateRect(hwnd, &outer, FALSE);
+        }
+        return 0;
+    }
     case WM_CAPTURECHANGED:
         g_dragging = 0;
         break;
@@ -2641,7 +2777,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         switch (LOWORD(wp)) {
         case 100:
             /* 模式下拉框切换: 空间曲线混淆(0)隐藏密钥框 */
-            if (HIWORD(wp) == CBN_SELCHANGE) update_key_visibility();
+            if (HIWORD(wp) == CBN_SELCHANGE) {
+                update_key_visibility();
+                SetFocus(hwnd);   /* 焦点回到主窗口, 滚轮用于预览缩放 */
+            }
             return 0;
         case 110: op_process(0, 0); return 0;
         case 111: op_process(1, 0); return 0;
