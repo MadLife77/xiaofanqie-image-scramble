@@ -26,16 +26,20 @@
 #include <stdint.h>
 #include <wchar.h>
 #include <math.h>
+#include <setjmp.h>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
+#include "jpeglib.h"
 
 /* 模式0(JPG)保存质量; 可通过编译参数 -DJPG_SAVE_QUALITY=n 覆盖 */
 #ifndef JPG_SAVE_QUALITY
 #define JPG_SAVE_QUALITY 95
 #endif
+/* 定义 FQT_JPEG_BASELINE 可关闭渐进式 JPEG, 改用兼容性最大的 baseline */
+/* #define FQT_JPEG_BASELINE */
 
 /* ======================= bionic libc rand (NetBSD random.c) ============== */
 /* 多线程安全: 状态放在调用者提供的 RandState 里, 不用全局变量 */
@@ -541,6 +545,78 @@ static int write_png_w(const wchar_t *path, int w, int h, const void *pix)
     return ok;
 }
 
+/* ---- JPEG 编码: libjpeg-turbo 优化哈夫曼 + 渐进式, 失败时回退 stb ---- */
+
+typedef struct {
+    struct jpeg_error_mgr pub;
+    jmp_buf jb;
+} JpgErr;
+
+static void jpg_error_exit(j_common_ptr cinfo)
+{
+    JpgErr *e = (JpgErr *)cinfo->err;
+    longjmp(e->jb, 1);
+}
+
+static int write_jpg_libjpeg(const wchar_t *path, int w, int h,
+                             const unsigned char *rgb)
+{
+    struct jpeg_compress_struct cinfo;
+    JpgErr jerr;
+    unsigned char *mem = NULL;
+    unsigned long memsz = 0;
+    FILE *f;
+    int ok;
+
+    memset(&cinfo, 0, sizeof(cinfo));
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpg_error_exit;
+    if (setjmp(jerr.jb)) {
+        jpeg_destroy_compress(&cinfo);
+        free(mem);
+        return 0;
+    }
+    jpeg_create_compress(&cinfo);
+    jpeg_mem_dest(&cinfo, &mem, &memsz);
+
+    cinfo.image_width = (JDIMENSION)w;
+    cinfo.image_height = (JDIMENSION)h;
+    cinfo.input_components = 3;
+    cinfo.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_quality(&cinfo, JPG_SAVE_QUALITY, TRUE);
+    /* 4:4:4: 不缩减色度, 与原先 stb q95 的行为保持一致 */
+    cinfo.comp_info[0].h_samp_factor = 1;
+    cinfo.comp_info[0].v_samp_factor = 1;
+    cinfo.comp_info[1].h_samp_factor = 1;
+    cinfo.comp_info[1].v_samp_factor = 1;
+    cinfo.comp_info[2].h_samp_factor = 1;
+    cinfo.comp_info[2].v_samp_factor = 1;
+    /* 优化哈夫曼表只改变熵编码, 解码像素与标准表完全一致 */
+    cinfo.optimize_coding = TRUE;
+#ifndef FQT_JPEG_BASELINE
+    /* 渐进式同样只改变熵编码顺序, 解码像素与 baseline 完全一致;
+       兼容极老解码器时可用 -DFQT_JPEG_BASELINE 关闭 */
+    jpeg_simple_progression(&cinfo);
+#endif
+    jpeg_start_compress(&cinfo, TRUE);
+    while (cinfo.next_scanline < cinfo.image_height) {
+        JSAMPROW row = (JSAMPROW)(rgb + (size_t)cinfo.next_scanline * (size_t)w * 3);
+        jpeg_write_scanlines(&cinfo, &row, 1);
+    }
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+
+    f = _wfopen(path, L"wb");
+    if (!f) { free(mem); return 0; }
+    ok = (fwrite(mem, 1, (size_t)memsz, f) == (size_t)memsz);
+    if (ok && ferror(f)) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    free(mem);
+    if (!ok) _wremove(path);
+    return ok;
+}
+
 static int write_jpg_w(const wchar_t *path, int w, int h, const void *pix)
 {
     FILE *f;
@@ -566,6 +642,11 @@ static int write_jpg_w(const wchar_t *path, int w, int h, const void *pix)
             rgb[i * 3 + 2] = (unsigned char)((s[i * 4 + 2] * a + 255u * (255u - a)) / 255u);
         }
     }
+    if (write_jpg_libjpeg(path, w, h, rgb)) {
+        free(rgb);
+        return 1;
+    }
+    /* libjpeg 编码失败时回退 stb, 保证仍能保存 */
     f = _wfopen(path, L"wb");
     if (!f) { free(rgb); return 0; }
     ok = stbi_write_jpg_to_func(file_write_cb, f, w, h, 3, rgb, JPG_SAVE_QUALITY);

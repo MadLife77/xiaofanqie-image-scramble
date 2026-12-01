@@ -22,6 +22,7 @@
 | 一键还原 | 「还原」把图片恢复成最初导入的像素数据，不必再跑一次解混淆 |
 | 进度提示 | 载入中 / 处理中 / 导出中均显示 `k/N`，失败图片缩略图红框标记 |
 | 默认路径保存 | 顶栏一键开关：直接保存到系统「下载」文件夹；超过 10 张自动建「小番茄混淆」子文件夹；开关状态重启后保持 |
+| JPEG 编码优化 | 空间曲线混淆保存 JPG 时使用 libjpeg-turbo 优化哈夫曼 + 渐进式；可用 `-DFQT_JPEG_BASELINE` 回退 baseline |
 | 保存气泡提示 | 保存结束后在顶栏下方右侧显示结果气泡（成功 / 失败），数秒后自动消失，不弹窗、不响铃 |
 | 逐张切换 | 缩略图滚动条两端的箭头按钮可切换到上一张 / 下一张 |
 | 大图量优化 | 载入与导出都在后台线程执行，UI 线程只负责刷新状态 |
@@ -92,11 +93,13 @@ xiaofanqie.exe pe2_out.png pe2_back.png pe2 0.666 0.666 1
 :: 1. 编译资源（图标）
 tools\w64\w64devkit\bin\windres.exe src\app.rc -O coff -o src\app.res
 
-:: 2. 编译主程序
+:: 2. 编译主程序（libjpeg.a 为预编译静态库，无需 CMake / C++ 工具链）
 tools\w64\w64devkit\bin\gcc.exe -O2 -municode -mwindows -static ^
-    -o dist\xiaofanqie.exe src\fqt.c src\app.res ^
-    -lgdi32 -luser32 -lcomdlg32 -lshell32 -lole32 -ladvapi32 -lm -I src
+    -o dist\xiaofanqie.exe src\fqt.c src\app.res src\jpeg\libjpeg.a ^
+    -lgdi32 -luser32 -lcomdlg32 -lshell32 -lole32 -ladvapi32 -lm -I src -I src\jpeg
 ```
+
+> 默认输出渐进式 JPEG；如需兼容极老解码器，在上面的 gcc 命令中加 `-DFQT_JPEG_BASELINE` 即可编译 baseline 版本。
 
 图标由 `src/icon.jpg` 生成：
 
@@ -118,6 +121,7 @@ src\mkico.exe src\icon.jpg src\app.ico
 │  ├─ app.ico            应用图标
 │  ├─ icon.jpg           图标源图
 │  ├─ mkico.c            JPG/PNG → ICO 小工具源码
+│  ├─ jpeg/              libjpeg-turbo 3.1.2 头文件、静态库与许可证
 │  └─ stb_image*.h       第三方图片编解码单头库（stb，公有领域 / MIT）
 └─ .gitignore            忽略本地编译工具链与中间产物
 ```
@@ -128,8 +132,9 @@ src\mkico.exe src\icon.jpg src\app.ico
 本程序的空间曲线混淆已与常见的希尔伯特曲线（`gilbert2d` + 黄金比例偏移）实现逐像素对齐。如果旧版本软件生成的混淆图无法还原，请用同一版本重新混淆。
 
 **2. 为什么空间曲线混淆保存的是 JPG 而不是 PNG？**
-参考站点（`tj.qdqqd.com/tphx`）的「小番茄混淆」与本程序算法完全一致（Gilbert 曲线 + 黄金比例偏移的像素置换），但它保存的是**无损 PNG**（`toDataURL()`，文件名 `.png`）。对混淆后的噪声图，PNG 体积反而更大：同一张 8 KB 测试图，参考站式 PNG 约 67 KB，本程序的 JPG（质量 95）约 29 KB，本程序体积约为参考站点的 2.3 分之一。
+参考站点（`tj.qdqqd.com/tphx`）的「小番茄混淆」与本程序算法完全一致（Gilbert 曲线 + 黄金比例偏移的像素置换），但它保存的是**无损 PNG**（`toDataURL()`，文件名 `.png`）。对混淆后的噪声图，PNG 体积反而更大：同一张 8 KB 测试图，参考站式 PNG 约 67 KB；本程序改用 libjpeg-turbo（质量 95、4:4:4、优化哈夫曼 + 渐进式）后约 **26.4 KB**（baseline 兼容模式约 27.4 KB），约为参考站点的 2.5 分之一。
 JPG 是有损压缩，混淆后的图再次解混淆无法逐字节恢复原文件；需要无损往返时，可在单张「存本图」时把扩展名改为 `.png`（批量导出固定按模式格式）。
+JPG 编码现使用 libjpeg-turbo 3.1.2：优化哈夫曼表只改变熵编码，渐进式与 baseline 的解码像素完全一致。实测混淆图：测试小图 29.6 KB → 26.4 KB（−10.5%），真实 4K 照片约 −5%，截图约 −13%。极老解码器若无法读取渐进式 JPEG，可用编译参数 `-DFQT_JPEG_BASELINE` 得到兼容性最大的 baseline 版本。
 曾经把质量降到 85（约 16 KB / 9 KB）来减小体积，但会降低跨工具解码后的还原质量，现已恢复为质量 95（4:4:4，不缩减色度）。如需自行调整，可用编译参数 `-DJPG_SAVE_QUALITY=n`。
 透明背景的图片导出 JPG 时会先合成到白色背景（与界面预览一致），不会出现黑底。
 
@@ -149,6 +154,11 @@ JPG 是有损压缩，混淆后的图再次解混淆无法逐字节恢复原文�
 
 **6. 提示「部分图片载入失败」？**
 部分格式或损坏的图片无法解码，其余图片会正常载入，失败的图片不会加入列表；请转换格式后重试。
+
+## 第三方组件
+
+- [stb](https://github.com/nothings/stb)：图片解码 / PNG 编码与 JPG 回退编码（公有领域 / MIT）。
+- [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) 3.1.2：JPG 编码（IJG / BSD-3-Clause），静态库与许可证见 `src/jpeg/`。
 
 ## 免责声明
 
