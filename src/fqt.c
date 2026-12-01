@@ -445,6 +445,7 @@ static int mode_pe2(uint32_t *src, uint32_t *dst, int w, int h, int stride,
 
     if (!reverse) {
         perm = (uint32_t *)malloc((size_t)h * 4);
+        if (!perm) { free(temp); return 1; }
         seed = d;
         for (col = 0; col < w; col++) {
             if (!chaos_perm((uint32_t)h, seed, &seed, perm)) { free(perm); free(temp); return 2; }
@@ -454,6 +455,7 @@ static int mode_pe2(uint32_t *src, uint32_t *dst, int w, int h, int stride,
         free(perm);
 
         perm = (uint32_t *)malloc((size_t)w * 4);
+        if (!perm) { free(temp); return 1; }
         seed = d;
         for (row = 0; row < h; row++) {
             if (!chaos_perm((uint32_t)w, seed, &seed, perm)) { free(perm); free(temp); return 2; }
@@ -463,6 +465,7 @@ static int mode_pe2(uint32_t *src, uint32_t *dst, int w, int h, int stride,
         free(perm);
     } else {
         perm = (uint32_t *)malloc((size_t)w * 4);
+        if (!perm) { free(temp); return 1; }
         seed = d;
         for (row = 0; row < h; row++) {
             if (!chaos_perm((uint32_t)w, seed, &seed, perm)) { free(perm); free(temp); return 2; }
@@ -472,6 +475,7 @@ static int mode_pe2(uint32_t *src, uint32_t *dst, int w, int h, int stride,
         free(perm);
 
         perm = (uint32_t *)malloc((size_t)h * 4);
+        if (!perm) { free(temp); return 1; }
         seed = d;
         for (col = 0; col < w; col++) {
             if (!chaos_perm((uint32_t)h, seed, &seed, perm)) { free(perm); free(temp); return 2; }
@@ -685,6 +689,7 @@ static uint32_t *g_preview_pixptr = NULL;
 /* 双缓冲后备缓冲区 (按窗口大小复用) */
 static HDC g_buf_dc = NULL;
 static HBITMAP g_buf_bmp = NULL;
+static HGDIOBJ g_buf_old = NULL;   /* 创建后备位图前 DC 中的原始位图, 删除前需换回 */
 static int g_buf_w = 0, g_buf_h = 0;
 static int g_cpu = 1;        /* 逻辑处理器数 */
 static int g_tc = 0;         /* 线程选择: 0=全部 1=一半 2=单线程 */
@@ -1567,12 +1572,19 @@ static void paint_all(HWND hwnd, HDC hdc, const RECT *rcPaint)
     GetClientRect(hwnd, &cr);
 
     /* 复用后备缓冲区 (按窗口大小), 避免每帧 CreateCompatibleBitmap */
-    if (!g_buf_dc) g_buf_dc = CreateCompatibleDC(hdc);
+    if (!g_buf_dc) { g_buf_dc = CreateCompatibleDC(hdc); g_buf_old = NULL; }
     if (g_buf_w != cr.right || g_buf_h != cr.bottom) {
-        if (g_buf_bmp) DeleteObject(g_buf_bmp);
+        if (g_buf_bmp) {
+            /* 位图仍被选入 DC 时 DeleteObject 只会延迟释放, 先换回原始位图 */
+            if (g_buf_old) SelectObject(g_buf_dc, g_buf_old);
+            DeleteObject(g_buf_bmp);
+            g_buf_bmp = NULL;
+        }
         g_buf_bmp = CreateCompatibleBitmap(hdc, cr.right, cr.bottom);
-        g_buf_w = cr.right; g_buf_h = cr.bottom;
-        SelectObject(g_buf_dc, g_buf_bmp);
+        if (g_buf_bmp) {
+            g_buf_old = SelectObject(g_buf_dc, g_buf_bmp);
+            g_buf_w = cr.right; g_buf_h = cr.bottom;
+        }
     }
     HDC mdc = g_buf_dc;
 
@@ -1796,16 +1808,20 @@ static void recreate_fonts(void)
     f3 = CreateFontW(h3, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                      CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    if (g_font) DeleteObject(g_font);
-    if (g_font_title) DeleteObject(g_font_title);
-    if (g_font_small) DeleteObject(g_font_small);
-    g_font = f1; g_font_title = f2; g_font_small = f3;
-    if (g_hwnd) {
-        HWND c = GetWindow(g_hwnd, GW_CHILD);
-        while (c) {
-            SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
-            c = GetWindow(c, GW_HWNDNEXT);
+    {
+        /* 先替换子控件字体, 再删除旧字体, 避免删除仍被控件引用的 GDI 对象 */
+        HFONT o1 = g_font, o2 = g_font_title, o3 = g_font_small;
+        g_font = f1; g_font_title = f2; g_font_small = f3;
+        if (g_hwnd) {
+            HWND c = GetWindow(g_hwnd, GW_CHILD);
+            while (c) {
+                SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+                c = GetWindow(c, GW_HWNDNEXT);
+            }
         }
+        if (o1) DeleteObject(o1);
+        if (o2) DeleteObject(o2);
+        if (o3) DeleteObject(o3);
     }
 }
 
@@ -2197,7 +2213,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (g_imgs[i].thumb) DeleteObject(g_imgs[i].thumb);
         }
         if (g_preview_bmp) { DeleteObject(g_preview_bmp); g_preview_bmp = NULL; }
-        if (g_buf_bmp) { DeleteObject(g_buf_bmp); g_buf_bmp = NULL; }
+        if (g_buf_bmp) {
+            if (g_buf_old) SelectObject(g_buf_dc, g_buf_old);
+            DeleteObject(g_buf_bmp);
+            g_buf_bmp = NULL;
+        }
         if (g_buf_dc) { DeleteDC(g_buf_dc); g_buf_dc = NULL; }
         if (g_font) DeleteObject(g_font);
         if (g_font_title) DeleteObject(g_font_title);
