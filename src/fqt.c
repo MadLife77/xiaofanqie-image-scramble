@@ -32,6 +32,11 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
+/* 模式0(JPG)保存质量; 可通过编译参数 -DJPG_SAVE_QUALITY=n 覆盖 */
+#ifndef JPG_SAVE_QUALITY
+#define JPG_SAVE_QUALITY 85
+#endif
+
 /* ======================= bionic libc rand (NetBSD random.c) ============== */
 /* 多线程安全: 状态放在调用者提供的 RandState 里, 不用全局变量 */
 
@@ -563,7 +568,7 @@ static int write_jpg_w(const wchar_t *path, int w, int h, const void *pix)
     }
     f = _wfopen(path, L"wb");
     if (!f) { free(rgb); return 0; }
-    ok = stbi_write_jpg_to_func(file_write_cb, f, w, h, 3, rgb, 95);
+    ok = stbi_write_jpg_to_func(file_write_cb, f, w, h, 3, rgb, JPG_SAVE_QUALITY);
     if (ok && ferror(f)) ok = 0;
     if (fclose(f) != 0) ok = 0;
     if (!ok) _wremove(path);
@@ -948,8 +953,16 @@ static int item_apply(ImgItem *it, int mode, const unsigned char *key,
     memcpy(dst, it->pix, (size_t)it->w * it->h * 4);
     rc = run_mode(it->pix, dst, it->w, it->h, mode, key, keylen, param, reverse, rs);
     if (rc == 0) {
-        if (it->pix != it->orig) free(it->pix);   /* 像素与 orig 共用时保留原图 */
-        it->pix = dst;
+        size_t bytes = (size_t)it->w * it->h * 4;
+        if (it->pix != it->orig && it->orig &&
+            memcmp(dst, it->orig, bytes) == 0) {
+            /* 解混淆后与原图像素完全一致: 丢弃新缓冲并回指原图, 不额外占一份内存 */
+            free(dst);
+            it->pix = it->orig;
+        } else {
+            if (it->pix != it->orig) free(it->pix);   /* 像素与 orig 共用时保留原图 */
+            it->pix = dst;
+        }
         /* 像素改变: 缩略图缓存失效 (预览缓存由 pix 指针比较自动失效) */
         if (it->thumb) { DeleteObject(it->thumb); it->thumb = NULL; }
     } else free(dst);
@@ -983,11 +996,19 @@ static void touch_file_now(const wchar_t *path)
     }
 }
 
+static int item_is_pristine(const ImgItem *it)
+{
+    if (!it->pix || !it->orig) return 0;
+    if (it->pix == it->orig) return 1;
+    if (it->w <= 0 || it->h <= 0) return 0;
+    return memcmp(it->pix, it->orig, (size_t)it->w * it->h * 4) == 0;
+}
+
 static int save_image_file(const wchar_t *path, const ImgItem *it, int jpg)
 {
-    /* 未处理过(含已还原)且目标格式与源文件一致: 直接复制原文件.
+    /* 未处理过(含已还原/解混淆回到原图)且目标格式与源文件一致: 直接复制原文件.
        避免 q95 重编码导致文件变大、画质损失和额外的全图编码内存. */
-    if (it->pix == it->orig && path_has_ext(it->path, jpg ? L"jpg" : L"png")) {
+    if (item_is_pristine(it) && path_has_ext(it->path, jpg ? L"jpg" : L"png")) {
         if (CopyFileW(it->path, path, FALSE)) {
             touch_file_now(path);
             return 1;
