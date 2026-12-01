@@ -736,6 +736,34 @@ static volatile LONG g_prog_done = 0;
 static int ui_busy(void) { return g_prog_state == 1 || g_prog_state == 3 ||
                                    g_prog_state == 4; }
 
+/* “使用默认路径保存”开关: 状态缓存在注册表, 下次启动恢复 */
+static int g_use_default_path = 0;
+#define REG_APP_KEY L"Software\\MadLife77\\XiaoFanQie"
+
+static void load_use_default_path(void)
+{
+    HKEY k;
+    DWORD v = 0, sz = sizeof(v), type = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_APP_KEY, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(k, L"DefaultSavePath", NULL, &type,
+                             (BYTE *)&v, &sz) == ERROR_SUCCESS && type == REG_DWORD)
+            g_use_default_path = v ? 1 : 0;
+        RegCloseKey(k);
+    }
+}
+
+static void save_use_default_path(void)
+{
+    HKEY k;
+    DWORD v = (DWORD)g_use_default_path;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_APP_KEY, 0, NULL, 0,
+                        KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        RegSetValueExW(k, L"DefaultSavePath", 0, REG_DWORD,
+                       (const BYTE *)&v, sizeof(v));
+        RegCloseKey(k);
+    }
+}
+
 static void refresh_ui(void);
 
 static const wchar_t *kModeNames[] = {
@@ -946,6 +974,52 @@ typedef struct {
 static int path_exists_w(const wchar_t *p)
 {
     return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
+}
+
+/* 取系统“下载”文件夹 (KnownFolder {374DE290-...}), 失败回退 %USERPROFILE%\Downloads */
+static int get_downloads_dir(wchar_t *out, int cap)
+{
+    HKEY k;
+    wchar_t raw[MAX_PATH * 2], expanded[MAX_PATH * 2];
+    DWORD sz = (DWORD)sizeof(raw), type = 0;
+    out[0] = 0;
+    raw[0] = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+            0, KEY_READ, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(k, L"{374DE290-123F-4565-9164-39C4925E467B}", NULL,
+                             &type, (BYTE *)raw, &sz) == ERROR_SUCCESS) {
+            const wchar_t *s = raw;
+            raw[MAX_PATH * 2 - 1] = 0;
+            if (type == REG_EXPAND_SZ &&
+                ExpandEnvironmentStringsW(raw, expanded, MAX_PATH * 2))
+                s = expanded;
+            wcsncpy(out, s, (size_t)cap - 1);
+            out[cap - 1] = 0;
+        }
+        RegCloseKey(k);
+    }
+    if (!out[0]) {
+        wchar_t up[MAX_PATH];
+        if (GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH) > 0) {
+            swprintf(out, (size_t)cap, L"%ls\\Downloads", up);
+        }
+    }
+    if (!out[0]) return 0;
+    if (!path_exists_w(out)) CreateDirectoryW(out, NULL);
+    return path_exists_w(out);
+}
+
+/* 生成不冲突的文件名: 已存在时依次尝试 "名字 (2).ext" */
+static void unique_path(wchar_t *name, int cap, const wchar_t *folder,
+                        const wchar_t *base, const wchar_t *ext)
+{
+    int n = 2;
+    swprintf(name, (size_t)cap, L"%ls\\%ls.%ls", folder, base, ext);
+    while (path_exists_w(name) && n <= 9999) {
+        swprintf(name, (size_t)cap, L"%ls\\%ls (%d).%ls", folder, base, n, ext);
+        n++;
+    }
 }
 
 /* 后台线程只读 g_imgs[i].{path,w,h,pix}; 导出期间 ui_busy() 保证这些字段不变 */
@@ -1428,6 +1502,55 @@ static void op_save(int all)
     wchar_t stem[MAX_PATH], name[MAX_PATH];
 
     if (g_count == 0 || g_cur < 0 || ui_busy()) return;
+
+    /* 默认路径模式: 不弹任何对话框, 直接存入系统“下载”文件夹;
+       待保存超过 10 张时, 自动建 “下载\小番茄混淆” 子目录 */
+    if (g_use_default_path) {
+        wchar_t dl[MAX_PATH], folder[MAX_PATH];
+        const wchar_t *ext = jpg ? L"jpg" : L"png";
+        if (!get_downloads_dir(dl, MAX_PATH)) {
+            MessageBoxW(g_hwnd, L"无法访问系统“下载”文件夹", L"存本图",
+                        MB_ICONERROR | MB_OK);
+            return;
+        }
+        if (all) {
+            SaveJob *job;
+            if (g_count > 10) {
+                swprintf(folder, MAX_PATH, L"%ls\\小番茄混淆", dl);
+                if (!path_exists_w(folder) && !CreateDirectoryW(folder, NULL)) {
+                    wchar_t em[MAX_PATH + 64];
+                    swprintf(em, MAX_PATH + 64,
+                             L"无法创建文件夹:\n%ls", folder);
+                    MessageBoxW(g_hwnd, em, L"存本图·全部", MB_ICONERROR | MB_OK);
+                    return;
+                }
+            } else {
+                wcsncpy(folder, dl, MAX_PATH - 1);
+                folder[MAX_PATH - 1] = 0;
+            }
+            job = (SaveJob *)calloc(1, sizeof(SaveJob));
+            if (!job) return;
+            job->n = g_count;
+            job->jpg = jpg;
+            wcsncpy(job->folder, folder, MAX_PATH - 1);
+            job->folder[MAX_PATH - 1] = 0;
+            start_save(job);
+        } else {
+            wchar_t base[MAX_PATH];
+            file_stem(g_imgs[g_cur].path, stem, MAX_PATH);
+            swprintf(base, MAX_PATH, L"%ls_混淆", stem);
+            unique_path(name, MAX_PATH, dl, base, ext);
+            if (save_image_file(name, &g_imgs[g_cur], jpg)) {
+                wchar_t msg[MAX_PATH + 32];
+                swprintf(msg, MAX_PATH + 32, L"已保存:\n%ls", name);
+                MessageBoxW(g_hwnd, msg, L"存本图", MB_ICONINFORMATION | MB_OK);
+            } else {
+                MessageBoxW(g_hwnd, L"保存失败", L"存本图", MB_ICONERROR | MB_OK);
+            }
+        }
+        return;
+    }
+
     if (all) {
         BROWSEINFOW bi;
         LPITEMIDLIST pidl;
@@ -1615,6 +1738,23 @@ static void draw_image_fit(HDC hdc, const ImgItem *it, const RECT *area)
     DeleteDC(mdc);
 }
 
+/* 滚动条两侧的 上一张/下一张 按钮 */
+static void draw_scroll_arrow(HDC hdc, RECT r, const wchar_t *glyph)
+{
+    HBRUSH br = CreateSolidBrush(RGB(232, 232, 238));
+    HFONT of;
+    FillRect(hdc, &r, br);
+    DeleteObject(br);
+    br = CreateSolidBrush(RGB(190, 190, 200));
+    FrameRect(hdc, &r, br);
+    DeleteObject(br);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(70, 70, 80));
+    of = (HFONT)SelectObject(hdc, g_font_small);
+    DrawTextW(hdc, glyph, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, of);
+}
+
 static COLORREF btn_color(int id)
 {
     switch (id) {
@@ -1678,6 +1818,31 @@ static void paint_all(HWND hwnd, HDC hdc, const RECT *rcPaint)
         DrawTextW(mdc, L"线程", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         rc.left = cr.right - LX(110); rc.right = cr.right - LX(20);
         DrawTextW(mdc, L"帮助", -1, &rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        /* “使用默认路径保存”开关 (线程左侧), 启用时右侧显示绿色 ✓ */
+        {
+            const wchar_t *label = L"使用默认路径保存";
+            RECT rb;
+            rb.left = cr.right - LX(380); rb.right = cr.right - LX(200);
+            rb.top = 0; rb.bottom = LY(48);
+            SetTextColor(mdc, RGB(230, 230, 236));
+            DrawTextW(mdc, label, -1, &rb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (g_use_default_path) {
+                SIZE sz;
+                int cx, tx;
+                GetTextExtentPoint32W(mdc, label, (int)wcslen(label), &sz);
+                cx = (rb.left + rb.right) / 2;
+                tx = cx + sz.cx / 2 + LX(6);
+                {
+                    RECT rk;
+                    rk.left = tx; rk.right = tx + LX(20);
+                    rk.top = 0; rk.bottom = LY(48);
+                    SetTextColor(mdc, RGB(76, 175, 80));
+                    DrawTextW(mdc, L"✓", -1, &rk,
+                              DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+            SetTextColor(mdc, RGB(255, 255, 255));
+        }
     } else {
         of = (HFONT)SelectObject(mdc, g_font);
     }
@@ -1851,6 +2016,19 @@ static void paint_all(HWND hwnd, HDC hdc, const RECT *rcPaint)
         }
     }
 
+    /* 滚动条两侧的 上一张 / 下一张 按钮 */
+    {
+        RECT lr, rr, tr;
+        lr.left = LX(STRIP_X); lr.right = LX(STRIP_X + 26);
+        lr.top = LY(SCROLL_Y); lr.bottom = LY(SCROLL_Y + 14);
+        rr.left = LX(STRIP_X + STRIP_W - 26); rr.right = LX(STRIP_X + STRIP_W);
+        rr.top = lr.top; rr.bottom = lr.bottom;
+        if (!rcPaint || IntersectRect(&tr, &lr, rcPaint))
+            draw_scroll_arrow(mdc, lr, L"<");
+        if (!rcPaint || IntersectRect(&tr, &rr, rcPaint))
+            draw_scroll_arrow(mdc, rr, L">");
+    }
+
     SelectObject(mdc, of);
     BitBlt(hdc, 0, 0, cr.right, cr.bottom, mdc, 0, 0, SRCCOPY);
 }
@@ -1911,8 +2089,8 @@ static void layout_children(HWND hwnd)
     if (g_btn_add)
         SetWindowPos(g_btn_add, NULL, LX(250), LY(430), LX(220), LY(56), swp);
     if (g_scroll)
-        SetWindowPos(g_scroll, NULL, LX(STRIP_X), LY(SCROLL_Y),
-                     LX(STRIP_W), LY(14), swp);
+        SetWindowPos(g_scroll, NULL, LX(STRIP_X + 28), LY(SCROLL_Y),
+                     LX(STRIP_W - 56), LY(14), swp);
 }
 
 /* 返回图片下标; -1 = “+”添加块; -2 = 不在缩略图上 */
@@ -1929,6 +2107,17 @@ static int hit_thumb(int x, int y)
     return -1;                           /* “+”添加块 */
 }
 
+/* 左/右按钮: 上一张 / 下一张 (每次只切换一张, 到边界停止) */
+static void select_step(int d)
+{
+    int n;
+    if (ui_busy() || g_count <= 0) return;
+    n = g_cur + d;
+    if (n < 0) n = 0;
+    if (n >= g_count) n = g_count - 1;
+    if (n != g_cur) { g_cur = n; refresh_ui(); }
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -1938,6 +2127,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         static const wchar_t *kRow2[] = { L"全部", L"全部", L"全部", L"全部", L"全部" };
 
         g_hwnd = hwnd;
+        load_use_default_path();   /* 恢复上次的“使用默认路径保存”开关 */
         recreate_fonts();
 
         g_combo = CreateWindowW(L"COMBOBOX", L"",
@@ -1967,7 +2157,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* 缩略图栏下方的水平滚动条 (替代原翻页箭头) */
         g_scroll = CreateWindowW(L"SCROLLBAR", L"",
                       WS_CHILD | SBS_HORZ,
-                      LX(STRIP_X), LY(SCROLL_Y), LX(STRIP_W), LY(14),
+                      LX(STRIP_X + 28), LY(SCROLL_Y), LX(STRIP_W - 56), LY(14),
                       hwnd, (HMENU)140, NULL, NULL);
 
         {
@@ -2011,6 +2201,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             show_thread_menu(hwnd); return 0;
         }
         if (y < 48 && x >= CLIENT_W - 110) { show_about(hwnd); return 0; }
+        /* “使用默认路径保存”开关 */
+        if (y < 48 && x >= CLIENT_W - 380 && x < CLIENT_W - 200) {
+            RECT tr;
+            g_use_default_path = !g_use_default_path;
+            save_use_default_path();
+            tr.left = LX(CLIENT_W - 380); tr.right = LX(CLIENT_W - 200);
+            tr.top = 0; tr.bottom = LY(48);
+            InvalidateRect(hwnd, &tr, FALSE);
+            return 0;
+        }
+        /* 滚动条两侧: 上一张 / 下一张 */
+        if (y >= SCROLL_Y && y <= SCROLL_Y + 14) {
+            if (x >= STRIP_X && x < STRIP_X + 26) { select_step(-1); return 0; }
+            if (x >= STRIP_X + STRIP_W - 26 && x < STRIP_X + STRIP_W) {
+                select_step(1); return 0;
+            }
+        }
         /* 缩略图栏: 按下先记起点, 移动阈值内视为点击, 超过则进入拖动滚动 */
         if (!ui_busy() && g_count > 0 &&
             y >= STRIP_Y && y <= STRIP_Y + THUMB &&
