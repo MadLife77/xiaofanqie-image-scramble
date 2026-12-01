@@ -34,7 +34,7 @@
 
 /* 模式0(JPG)保存质量; 可通过编译参数 -DJPG_SAVE_QUALITY=n 覆盖 */
 #ifndef JPG_SAVE_QUALITY
-#define JPG_SAVE_QUALITY 85
+#define JPG_SAVE_QUALITY 95
 #endif
 
 /* ======================= bionic libc rand (NetBSD random.c) ============== */
@@ -676,6 +676,7 @@ static int process_file(const wchar_t *inpath, const wchar_t *outpath,
 #define WM_LOADDONE  (WM_APP + 2)
 #define WM_SAVEDONE  (WM_APP + 3)
 #define TIMER_PROG 1
+#define TIMER_TOAST 2
 
 #define COL_TOPBAR  RGB(31, 31, 44)
 #define COL_BG      RGB(240, 240, 245)
@@ -738,6 +739,10 @@ static int g_prog_is_load = 0;      /* 状态 2 的完成提示用“载入完�
 static int g_prog_is_save = 0;      /* 状态 2 的完成提示用“导出完成” */
 static volatile LONG g_prog_done = 0;
 
+/* 保存结果气泡: 显示在顶栏下方右侧空白区, 自动消失 (不弹窗、不响铃) */
+static wchar_t g_toast_text[512];
+static int g_toast_err = 0;
+
 /* 处理中(1) / 载入中(3) / 导出中(4) 期间禁止交互操作 */
 static int ui_busy(void) { return g_prog_state == 1 || g_prog_state == 3 ||
                                    g_prog_state == 4; }
@@ -768,6 +773,53 @@ static void save_use_default_path(void)
                        (const BYTE *)&v, sizeof(v));
         RegCloseKey(k);
     }
+}
+
+/* ---- 保存结果气泡: 顶栏下方右侧空白区 (红框处), 自动消失 ---- */
+
+static void toast_rect(HWND hwnd, RECT *r)
+{
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    r->right = cr.right - LX(16);
+    r->left = r->right - LX(208);
+    /* 避开模式下拉框子窗口, 否则气泡会被下拉框遮挡 */
+    if (r->left < LX(498)) r->left = LX(498);
+    if (r->left > r->right - LX(120)) r->left = r->right - LX(120);
+    r->top = LY(104);
+    r->bottom = r->top + LY(80);
+}
+
+static void show_toast(const wchar_t *text, int err)
+{
+    if (!g_hwnd || !text) return;
+    wcsncpy(g_toast_text, text, 511);
+    g_toast_text[511] = 0;
+    g_toast_err = err;
+    KillTimer(g_hwnd, TIMER_TOAST);
+    /* 成功提示 3.6 秒, 失败提示 5.2 秒; 不使用系统提示音 */
+    SetTimer(g_hwnd, TIMER_TOAST, err ? 5200 : 3600, NULL);
+    InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
+/* 单张保存成功: 只显示文件名, 过长截断, 避免撑破小气泡 */
+static void toast_saved_file(const wchar_t *name)
+{
+    const wchar_t *leaf = wcsrchr(name, L'\\');
+    wchar_t shown[24], msg[MAX_PATH + 32];
+    size_t n, i;
+    leaf = leaf ? leaf + 1 : name;
+    n = wcslen(leaf);
+    if (n > 21) {
+        for (i = 0; i < 21; i++) shown[i] = leaf[i];
+        shown[21] = L'…';
+        shown[22] = 0;
+    } else {
+        wcsncpy(shown, leaf, 23);
+        shown[23] = 0;
+    }
+    swprintf(msg, MAX_PATH + 32, L"已保存\n%ls", shown);
+    show_toast(msg, 0);
 }
 
 static void refresh_ui(void);
@@ -1566,8 +1618,7 @@ static void op_save(int all)
         wchar_t dl[MAX_PATH], folder[MAX_PATH];
         const wchar_t *ext = jpg ? L"jpg" : L"png";
         if (!get_downloads_dir(dl, MAX_PATH)) {
-            MessageBoxW(g_hwnd, L"无法访问系统“下载”文件夹", L"存本图",
-                        MB_ICONERROR | MB_OK);
+            show_toast(L"无法访问系统“下载”文件夹", 1);
             return;
         }
         if (all) {
@@ -1575,10 +1626,7 @@ static void op_save(int all)
             if (g_count > 10) {
                 swprintf(folder, MAX_PATH, L"%ls\\小番茄混淆", dl);
                 if (!path_exists_w(folder) && !CreateDirectoryW(folder, NULL)) {
-                    wchar_t em[MAX_PATH + 64];
-                    swprintf(em, MAX_PATH + 64,
-                             L"无法创建文件夹:\n%ls", folder);
-                    MessageBoxW(g_hwnd, em, L"存本图·全部", MB_ICONERROR | MB_OK);
+                    show_toast(L"无法创建保存文件夹", 1);
                     return;
                 }
             } else {
@@ -1598,11 +1646,9 @@ static void op_save(int all)
             swprintf(base, MAX_PATH, L"%ls_混淆", stem);
             unique_path(name, MAX_PATH, dl, base, ext);
             if (save_image_file(name, &g_imgs[g_cur], jpg)) {
-                wchar_t msg[MAX_PATH + 32];
-                swprintf(msg, MAX_PATH + 32, L"已保存:\n%ls", name);
-                MessageBoxW(g_hwnd, msg, L"存本图", MB_ICONINFORMATION | MB_OK);
+                toast_saved_file(name);
             } else {
-                MessageBoxW(g_hwnd, L"保存失败", L"存本图", MB_ICONERROR | MB_OK);
+                show_toast(L"保存失败", 1);
             }
         }
         return;
@@ -1670,11 +1716,9 @@ static void op_save(int all)
                 swprintf(name, MAX_PATH, L"%ls.%ls", base, fmt_jpg ? L"jpg" : L"png");
             }
             if (save_image_file(name, &g_imgs[g_cur], fmt_jpg)) {
-                wchar_t msg[MAX_PATH + 32];
-                swprintf(msg, MAX_PATH + 32, L"已保存:\n%ls", name);
-                MessageBoxW(g_hwnd, msg, L"存本图", MB_ICONINFORMATION | MB_OK);
+                toast_saved_file(name);
             } else {
-                MessageBoxW(g_hwnd, L"保存失败", L"存本图", MB_ICONERROR | MB_OK);
+                show_toast(L"保存失败", 1);
             }
         }
     }
@@ -2059,6 +2103,34 @@ static void paint_all(HWND hwnd, HDC hdc, const RECT *rcPaint)
     }
 
 
+    /* 保存结果气泡: 画在最上层, 数秒后由 TIMER_TOAST 自动清除 */
+    if (g_toast_text[0]) {
+        RECT tr, tx;
+        HBRUSH br;
+        HPEN pn;
+        HGDIOBJ ob, op;
+        toast_rect(hwnd, &tr);
+        br = CreateSolidBrush(g_toast_err ? RGB(253, 235, 236)
+                                          : RGB(232, 245, 233));
+        pn = CreatePen(PS_SOLID, 1, g_toast_err ? RGB(229, 57, 53)
+                                                : RGB(76, 175, 80));
+        ob = SelectObject(mdc, br);
+        op = SelectObject(mdc, pn);
+        RoundRect(mdc, tr.left, tr.top, tr.right, tr.bottom,
+                  LX(12), LX(12));
+        SelectObject(mdc, ob);
+        SelectObject(mdc, op);
+        DeleteObject(br);
+        DeleteObject(pn);
+        SetBkMode(mdc, TRANSPARENT);
+        SelectObject(mdc, g_font_small);
+        SetTextColor(mdc, g_toast_err ? RGB(150, 20, 20) : RGB(27, 94, 32));
+        tx = tr;
+        InflateRect(&tx, -LX(8), -LY(6));
+        DrawTextW(mdc, g_toast_text, -1, &tx,
+                  DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+    }
+
     SelectObject(mdc, of);
     BitBlt(hdc, 0, 0, cr.right, cr.bottom, mdc, 0, 0, SRCCOPY);
 }
@@ -2310,6 +2382,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             repaint_status();
             return 0;
         }
+        if (wp == TIMER_TOAST) {
+            KillTimer(hwnd, TIMER_TOAST);
+            g_toast_text[0] = 0;
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         break;
     case WM_LOADDONE: {
         LoadJob *job = (LoadJob *)lp;
@@ -2353,24 +2431,32 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SaveJob *job = (SaveJob *)lp;
         KillTimer(hwnd, TIMER_PROG);
         if (job) {
-            wchar_t msg[MAX_PATH + 192];
+            wchar_t msg[256], leaf[MAX_PATH];
+            const wchar_t *p;
             g_prog_fail = job->fail;
+            p = wcsrchr(job->folder, L'\\');
+            wcsncpy(leaf, p ? p + 1 : job->folder, MAX_PATH - 1);
+            leaf[MAX_PATH - 1] = 0;
+            if (wcslen(leaf) > 16) { leaf[15] = L'…'; leaf[16] = 0; }
             if (job->fail > 0 && job->renamed > 0)
-                swprintf(msg, MAX_PATH + 192,
-                         L"已保存 %d / %d 张到:\n%ls\n(%d 张保存失败，%d 个同名文件已自动重命名)",
-                         job->ok, job->n, job->folder, job->fail, job->renamed);
+                swprintf(msg, 256, L"已保存 %d/%d 张\n%d 张失败 · %d 个重命名",
+                         job->ok, job->n, job->fail, job->renamed);
             else if (job->fail > 0)
-                swprintf(msg, MAX_PATH + 192,
-                         L"已保存 %d / %d 张到:\n%ls\n(%d 张保存失败)",
-                         job->ok, job->n, job->folder, job->fail);
+                swprintf(msg, 256, L"已保存 %d/%d 张\n%d 张失败",
+                         job->ok, job->n, job->fail);
             else if (job->renamed > 0)
-                swprintf(msg, MAX_PATH + 192,
-                         L"已保存 %d / %d 张到:\n%ls\n(%d 个同名文件已自动重命名)",
-                         job->ok, job->n, job->folder, job->renamed);
+                swprintf(msg, 256, L"已保存 %d/%d 张\n%d 个同名已重命名",
+                         job->ok, job->n, job->renamed);
             else
-                swprintf(msg, MAX_PATH + 192, L"已保存 %d / %d 张到:\n%ls",
-                         job->ok, job->n, job->folder);
-            MessageBoxW(hwnd, msg, L"存本图·全部", MB_ICONINFORMATION | MB_OK);
+                swprintf(msg, 256, L"已保存 %d/%d 张", job->ok, job->n);
+            if (leaf[0]) {
+                size_t l = wcslen(msg);
+                if (l + 2 + wcslen(leaf) < 256) {
+                    msg[l] = L'\n';
+                    wcscpy(msg + l + 1, leaf);
+                }
+            }
+            show_toast(msg, job->fail > 0);
             free(job);
         }
         g_prog_state = 2;   /* 状态行显示“导出完成: n/N[, 导出失败 f 张]” */
