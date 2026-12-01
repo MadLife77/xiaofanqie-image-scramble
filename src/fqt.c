@@ -788,6 +788,7 @@ typedef struct {
     uint32_t *pix;   /* 当前像素 (RGBA) */
     uint32_t *orig;  /* 最初载入的像素, 供“还原” */
     int fail;        /* 上一次批处理是否失败 (缩略图标红) */
+    int last_op;     /* 最后一次操作: 0=未处理 1=混淆 2=解混淆 (保存命名用) */
     HBITMAP thumb;   /* 缓存的缩略图 DIB (THUMB x THUMB 预乘 alpha), NULL 需重建 */
 } ImgItem;
 
@@ -887,17 +888,18 @@ static void show_toast(const wchar_t *text, int err)
 static void toast_saved_file(const wchar_t *name)
 {
     const wchar_t *leaf = wcsrchr(name, L'\\');
-    wchar_t shown[24], msg[MAX_PATH + 32];
+    wchar_t shown[28], msg[MAX_PATH + 32];
     size_t n, i;
     leaf = leaf ? leaf + 1 : name;
     n = wcslen(leaf);
-    if (n > 21) {
-        for (i = 0; i < 21; i++) shown[i] = leaf[i];
-        shown[21] = L'…';
-        shown[22] = 0;
+    /* 新命名 【混淆】_YYYYMMDD_HHMMSS.jpg 共 24~25 个字符, 完整显示 */
+    if (n > 25) {
+        for (i = 0; i < 24; i++) shown[i] = leaf[i];
+        shown[24] = L'…';
+        shown[25] = 0;
     } else {
-        wcsncpy(shown, leaf, 23);
-        shown[23] = 0;
+        wcsncpy(shown, leaf, 27);
+        shown[27] = 0;
     }
     swprintf(msg, MAX_PATH + 32, L"已保存\n%ls", shown);
     show_toast(msg, 0);
@@ -1087,6 +1089,7 @@ static int item_apply(ImgItem *it, int mode, const unsigned char *key,
     rc = run_mode(it->pix, dst, it->w, it->h, mode, key, keylen, param, reverse, rs);
     if (rc == 0) {
         size_t bytes = (size_t)it->w * it->h * 4;
+        it->last_op = reverse ? 2 : 1;   /* 0=未处理 1=混淆 2=解混淆 */
         if (it->pix != it->orig && it->orig &&
             memcmp(dst, it->orig, bytes) == 0) {
             /* 解混淆后与原图像素完全一致: 丢弃新缓冲并回指原图, 不额外占一份内存 */
@@ -1212,26 +1215,36 @@ static void unique_path(wchar_t *name, int cap, const wchar_t *folder,
     }
 }
 
+/* 保存基名: 未处理/已还原沿用原文件名; 混淆/解混淆使用【操作】_年月日_时分秒 */
+static void save_base_name(const ImgItem *it, wchar_t *out, int cap)
+{
+    if (it->last_op == 1 || it->last_op == 2) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        swprintf(out, (size_t)cap, L"【%ls】_%04d%02d%02d_%02d%02d%02d",
+                 it->last_op == 1 ? L"混淆" : L"解混淆",
+                 (int)st.wYear, (int)st.wMonth, (int)st.wDay,
+                 (int)st.wHour, (int)st.wMinute, (int)st.wSecond);
+    } else {
+        wchar_t stem[MAX_PATH];
+        file_stem(it->path, stem, MAX_PATH);
+        wcsncpy(out, stem, (size_t)cap - 1);
+        out[cap - 1] = 0;
+    }
+}
+
 /* 后台线程只读 g_imgs[i].{path,w,h,pix}; 导出期间 ui_busy() 保证这些字段不变 */
 static DWORD WINAPI save_worker(LPVOID p)
 {
     SaveJob *job = (SaveJob *)p;
     int i;
     for (i = 0; i < job->n; i++) {
-        wchar_t stem[MAX_PATH], name[MAX_PATH];
+        wchar_t base[MAX_PATH], name[MAX_PATH], first[MAX_PATH];
         const wchar_t *ext = job->jpg ? L"jpg" : L"png";
-        file_stem(g_imgs[i].path, stem, MAX_PATH);
-        swprintf(name, MAX_PATH, L"%ls\\%ls_%d.%ls", job->folder, stem, i, ext);
-        if (path_exists_w(name)) {
-            /* 不覆盖已有文件: 依次尝试 "名字_序号 (2).ext" 直到不冲突 */
-            int n = 2;
-            do {
-                swprintf(name, MAX_PATH, L"%ls\\%ls_%d (%d).%ls",
-                         job->folder, stem, i, n, ext);
-                n++;
-            } while (path_exists_w(name) && n <= 9999);
-            job->renamed++;
-        }
+        save_base_name(&g_imgs[i], base, MAX_PATH);
+        swprintf(first, MAX_PATH, L"%ls\\%ls.%ls", job->folder, base, ext);
+        unique_path(name, MAX_PATH, job->folder, base, ext);
+        if (wcscmp(name, first) != 0) job->renamed++;
         if (save_image_file(name, &g_imgs[i], job->jpg)) job->ok++;
         else job->fail++;
         InterlockedIncrement(&g_prog_done);
@@ -1470,6 +1483,7 @@ static DWORD WINAPI restore_worker(LPVOID p)
             g_imgs[i].pix = g_imgs[i].orig;
         }
         g_imgs[i].fail = 0;
+        g_imgs[i].last_op = 0;   /* 已还原: 保存时沿用原文件名 */
         InterlockedIncrement(&g_prog_done);
     }
     return 0;
@@ -1678,6 +1692,7 @@ static void op_restore(int all)
         }
         invalidate_item_view(g_cur);
         g_imgs[g_cur].fail = 0;
+        g_imgs[g_cur].last_op = 0;   /* 已还原: 保存时沿用原文件名 */
         InterlockedExchange(&g_prog_done, 1);
         g_prog_fail = 0;
         g_prog_state = 2;
@@ -1689,7 +1704,7 @@ static void op_restore(int all)
 static void op_save(int all)
 {
     int jpg = (get_mode() == 0);
-    wchar_t stem[MAX_PATH], name[MAX_PATH];
+    wchar_t name[MAX_PATH];
 
     if (g_count == 0 || g_cur < 0 || ui_busy()) return;
 
@@ -1723,8 +1738,7 @@ static void op_save(int all)
             start_save(job);
         } else {
             wchar_t base[MAX_PATH];
-            file_stem(g_imgs[g_cur].path, stem, MAX_PATH);
-            swprintf(base, MAX_PATH, L"%ls_混淆", stem);
+            save_base_name(&g_imgs[g_cur], base, MAX_PATH);
             unique_path(name, MAX_PATH, dl, base, ext);
             if (save_image_file(name, &g_imgs[g_cur], jpg)) {
                 toast_saved_file(name);
@@ -1759,8 +1773,9 @@ static void op_save(int all)
         start_save(job);   /* 完成提示在 WM_SAVEDONE 里弹出 */
     } else {
         OPENFILENAMEW ofn;
-        file_stem(g_imgs[g_cur].path, stem, MAX_PATH);
-        swprintf(name, MAX_PATH, L"%ls_混淆.%ls", stem, jpg ? L"jpg" : L"png");
+        wchar_t defbase[MAX_PATH];
+        save_base_name(&g_imgs[g_cur], defbase, MAX_PATH);
+        swprintf(name, MAX_PATH, L"%ls.%ls", defbase, jpg ? L"jpg" : L"png");
         ZeroMemory(&ofn, sizeof(ofn));
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = g_hwnd;
