@@ -956,8 +956,43 @@ static int item_apply(ImgItem *it, int mode, const unsigned char *key,
     return rc;
 }
 
+static int path_has_ext(const wchar_t *path, const wchar_t *ext)
+{
+    const wchar_t *dot = wcsrchr(path, L'.');
+    const wchar_t *bs = wcsrchr(path, L'\\');
+    if (!dot || (bs && dot < bs)) return 0;
+    dot++;
+    if (_wcsicmp(dot, ext) == 0) return 1;
+    if (_wcsicmp(ext, L"jpg") == 0 && _wcsicmp(dot, L"jpeg") == 0) return 1;
+    return 0;
+}
+
+/* CopyFile 会保留源文件的创建/修改时间, 保存后改为当前时间 */
+static void touch_file_now(const wchar_t *path)
+{
+    HANDLE h = CreateFileW(path, FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        FILETIME ft;
+        SYSTEMTIME st;
+        GetSystemTime(&st);
+        if (SystemTimeToFileTime(&st, &ft))
+            SetFileTime(h, &ft, NULL, &ft);
+        CloseHandle(h);
+    }
+}
+
 static int save_image_file(const wchar_t *path, const ImgItem *it, int jpg)
 {
+    /* 未处理过(含已还原)且目标格式与源文件一致: 直接复制原文件.
+       避免 q95 重编码导致文件变大、画质损失和额外的全图编码内存. */
+    if (it->pix == it->orig && path_has_ext(it->path, jpg ? L"jpg" : L"png")) {
+        if (CopyFileW(it->path, path, FALSE)) {
+            touch_file_now(path);
+            return 1;
+        }
+    }
     if (jpg) return write_jpg_w(path, it->w, it->h, it->pix);
     return write_png_w(path, it->w, it->h, it->pix);
 }
