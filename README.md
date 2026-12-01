@@ -81,7 +81,9 @@ xiaofanqie.exe pe2_out.png pe2_back.png pe2 0.666 0.666 1
 
 ## 编译
 
-需要一个支持 Win64 的 GCC 工具链。本仓库使用 [w64devkit](https://github.com/skeeto/w64devkit) 编译（体积较大，未随仓库提交，请自行下载解压到 `tools\w64\w64devkit\`）：
+需要一个支持 Win64 的 GCC 工具链。本仓库使用 [w64devkit](https://github.com/skeeto/w64devkit) 编译（体积较大，未随仓库提交，请自行下载解压到 `tools\w64\w64devkit\`）。
+
+> 本工程已将工具链裁剪为「仅 C / Win32 构建」所需组件（保留 gcc、windres、as、ld、binutils、make 等，移除 g++/gfortran/CMake/gdb/32 位库/文档），约 365 MB。如需 C++、Fortran、CMake 或调试器，请重新解压完整版 w64devkit。
 
 ```bat
 :: 1. 编译资源（图标）

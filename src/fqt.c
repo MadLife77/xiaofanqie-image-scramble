@@ -794,9 +794,7 @@ static DWORD WINAPI load_worker(LPVOID p)
             unsigned char *d;
             it->fail = 1;
             d = load_image_w(job->paths[i], &w, &h);
-            if (d) it->orig = (uint32_t *)malloc((size_t)w * h * 4);
-            if (!d || !it->orig) {
-                if (d) stbi_image_free(d);
+            if (!d) {
                 job->fail++;
                 if (!job->first_fail[0]) {
                     wcsncpy(job->first_fail, job->paths[i], MAX_PATH - 1);
@@ -806,8 +804,9 @@ static DWORD WINAPI load_worker(LPVOID p)
                 wcsncpy(it->path, job->paths[i], MAX_PATH - 1);
                 it->path[MAX_PATH - 1] = 0;
                 it->w = w; it->h = h;
-                it->pix = (uint32_t *)d;
-                memcpy(it->orig, d, (size_t)w * h * 4);
+                /* 写时复制: 未处理时 pix 直接指向 orig, 省掉每图一份全尺寸副本 */
+                it->orig = (uint32_t *)d;
+                it->pix = it->orig;
                 it->thumb = NULL;
                 it->fail = 0;
             }
@@ -847,7 +846,8 @@ static void start_load(PathList *pl)
 static void remove_item(int idx)
 {
     if (idx < 0 || idx >= g_count) return;
-    free(g_imgs[idx].pix);
+    /* 未处理时 pix 与 orig 共用一块内存 (写时复制), 不能重复释放 */
+    if (g_imgs[idx].pix != g_imgs[idx].orig) free(g_imgs[idx].pix);
     free(g_imgs[idx].orig);
     if (g_imgs[idx].thumb) DeleteObject(g_imgs[idx].thumb);
     if (g_preview_k == idx) {
@@ -863,6 +863,18 @@ static void remove_item(int idx)
     if (g_count == 0) g_cur = -1;
 }
 
+/* 像素内容原地变化后失效该图的缩略图与预览缓存 (还原用) */
+static void invalidate_item_view(int idx)
+{
+    if (idx < 0 || idx >= g_count) return;
+    if (g_imgs[idx].thumb) { DeleteObject(g_imgs[idx].thumb); g_imgs[idx].thumb = NULL; }
+    if (g_preview_k == idx) {
+        if (g_preview_bmp) { DeleteObject(g_preview_bmp); g_preview_bmp = NULL; }
+        g_preview_k = -1;
+        g_preview_pixptr = NULL;
+    }
+}
+
 /* 就地处理一张图片 (src/dst 不同缓冲, 与原生实现一致) */
 static int item_apply(ImgItem *it, int mode, const unsigned char *key,
                       size_t keylen, double param, int reverse, RandState *rs)
@@ -875,7 +887,8 @@ static int item_apply(ImgItem *it, int mode, const unsigned char *key,
     memcpy(dst, it->pix, (size_t)it->w * it->h * 4);
     rc = run_mode(it->pix, dst, it->w, it->h, mode, key, keylen, param, reverse, rs);
     if (rc == 0) {
-        free(it->pix); it->pix = dst;
+        if (it->pix != it->orig) free(it->pix);   /* 像素与 orig 共用时保留原图 */
+        it->pix = dst;
         /* 像素改变: 缩略图缓存失效 (预览缓存由 pix 指针比较自动失效) */
         if (it->thumb) { DeleteObject(it->thumb); it->thumb = NULL; }
     } else free(dst);
@@ -1139,9 +1152,11 @@ static DWORD WINAPI restore_worker(LPVOID p)
     RestoreArgs *a = (RestoreArgs *)p;
     int i;
     for (i = a->i0; i < a->i1; i++) {
-        if (g_imgs[i].pix && g_imgs[i].orig)
-            memcpy(g_imgs[i].pix, g_imgs[i].orig,
-                   (size_t)g_imgs[i].w * g_imgs[i].h * 4);
+        /* 直接丢弃处理后的缓冲并回指原始像素, 无需 memcpy 且立即释放内存 */
+        if (g_imgs[i].pix && g_imgs[i].orig && g_imgs[i].pix != g_imgs[i].orig) {
+            free(g_imgs[i].pix);
+            g_imgs[i].pix = g_imgs[i].orig;
+        }
         g_imgs[i].fail = 0;
         InterlockedIncrement(&g_prog_done);
     }
@@ -1345,8 +1360,11 @@ static void op_restore(int all)
         g_prog_total = 1;
         InterlockedExchange(&g_prog_done, 0);
         repaint_status();
-        memcpy(g_imgs[g_cur].pix, g_imgs[g_cur].orig,
-               (size_t)g_imgs[g_cur].w * g_imgs[g_cur].h * 4);
+        if (g_imgs[g_cur].pix != g_imgs[g_cur].orig) {
+            free(g_imgs[g_cur].pix);
+            g_imgs[g_cur].pix = g_imgs[g_cur].orig;   /* 回指原图, 释放处理缓冲 */
+        }
+        invalidate_item_view(g_cur);
         g_imgs[g_cur].fail = 0;
         InterlockedExchange(&g_prog_done, 1);
         g_prog_fail = 0;
@@ -1992,7 +2010,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     ImgItem *it = &job->tmp[i];
                     if (it->fail) continue;
                     if (g_count >= MAX_IMGS) {
-                        free(it->pix); free(it->orig);
+                        if (it->pix != it->orig) free(it->pix);
+                        free(it->orig);
                         g_prog_fail++;
                         continue;
                     }
@@ -2044,6 +2063,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (j) {
             g_prog_fail = j->fail;
             g_last_ms = j->ms;
+            if (j->is_restore) {
+                /* 像素被还原: 丢弃所有缩略图/预览缓存, 避免显示旧内容 */
+                int i;
+                for (i = 0; i < g_count; i++) {
+                    if (g_imgs[i].thumb) {
+                        DeleteObject(g_imgs[i].thumb);
+                        g_imgs[i].thumb = NULL;
+                    }
+                }
+                if (g_preview_bmp) { DeleteObject(g_preview_bmp); g_preview_bmp = NULL; }
+                g_preview_k = -1;
+                g_preview_pixptr = NULL;
+            }
             free(j->aa);
             free(j);
         }
@@ -2160,7 +2192,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY: {
         int i;
         for (i = 0; i < g_count; i++) {
-            free(g_imgs[i].pix);
+            if (g_imgs[i].pix != g_imgs[i].orig) free(g_imgs[i].pix);
             free(g_imgs[i].orig);
             if (g_imgs[i].thumb) DeleteObject(g_imgs[i].thumb);
         }
