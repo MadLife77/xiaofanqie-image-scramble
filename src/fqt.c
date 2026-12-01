@@ -664,7 +664,8 @@ static int process_file(const wchar_t *inpath, const wchar_t *outpath,
 #define STRIP_Y 704
 #define STRIP_X 16
 #define STRIP_W (CLIENT_W - 2 * STRIP_X)
-#define SCROLL_Y (STRIP_Y + THUMB + 10)
+#define SCROLL_Y (STRIP_Y + THUMB)   /* 紧贴缩略图下沿, 与按钮行之间不留空白 */
+#define SCROLL_H 24
 #define IDI_APPICON 101
 #define WM_BATCHDONE (WM_APP + 1)
 #define WM_LOADDONE  (WM_APP + 2)
@@ -2063,7 +2064,7 @@ static void layout_children(HWND hwnd)
         SetWindowPos(g_btn_add, NULL, LX(250), LY(430), LX(220), LY(56), swp);
     if (g_scroll)
         SetWindowPos(g_scroll, NULL, LX(STRIP_X), LY(SCROLL_Y),
-                     LX(STRIP_W), LY(14), swp);
+                     LX(STRIP_W), LY(SCROLL_H), swp);
 }
 
 /* 返回图片下标; -1 = “+”添加块; -2 = 不在缩略图上 */
@@ -2130,7 +2131,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* 缩略图栏下方的水平滚动条 (替代原翻页箭头) */
         g_scroll = CreateWindowW(L"SCROLLBAR", L"",
                       WS_CHILD | SBS_HORZ,
-                      LX(STRIP_X), LY(SCROLL_Y), LX(STRIP_W), LY(14),
+                      LX(STRIP_X), LY(SCROLL_Y), LX(STRIP_W), LY(SCROLL_H),
                       hwnd, (HMENU)140, NULL, NULL);
 
         {
