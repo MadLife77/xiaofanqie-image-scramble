@@ -38,8 +38,13 @@
 #ifndef JPG_SAVE_QUALITY
 #define JPG_SAVE_QUALITY 95
 #endif
-/* 定义 FQT_JPEG_BASELINE 可关闭渐进式 JPEG, 改用兼容性最大的 baseline */
-/* #define FQT_JPEG_BASELINE */
+/* 渐进式 JPEG 兼容开关: 0=渐进式(体积更小) 1=baseline(兼容旧解码器) */
+/* 定义 FQT_JPEG_BASELINE 可让默认值变为 baseline, 界面仍可切换 */
+#ifdef FQT_JPEG_BASELINE
+static int g_jpeg_baseline = 1;
+#else
+static int g_jpeg_baseline = 0;
+#endif
 
 /* ======================= bionic libc rand (NetBSD random.c) ============== */
 /* 多线程安全: 状态放在调用者提供的 RandState 里, 不用全局变量 */
@@ -516,15 +521,150 @@ static int run_mode(uint32_t *src, uint32_t *dst, int w, int h,
 
 /* ============================== 工具函数 ================================ */
 
+/* 读取 JPEG 的 EXIF Orientation (1~8), 非 JPEG/无 EXIF 返回 1 */
+static int jpeg_exif_orientation(const wchar_t *path)
+{
+    FILE *f = _wfopen(path, L"rb");
+    unsigned char *buf;
+    size_t n, pos;
+    int result = 1;
+
+    if (!f) return 1;
+    buf = (unsigned char *)malloc(65536);
+    if (!buf) { fclose(f); return 1; }
+    n = fread(buf, 1, 65536, f);
+    fclose(f);
+    if (n < 4 || buf[0] != 0xFF || buf[1] != 0xD8) { free(buf); return 1; }
+
+    pos = 2;
+    while (pos + 4 <= n) {
+        unsigned char marker;
+        unsigned len;
+        if (buf[pos] != 0xFF) { pos++; continue; }
+        while (pos < n && buf[pos] == 0xFF) pos++;
+        if (pos >= n) break;
+        marker = buf[pos++];
+        if (marker == 0x00) continue;
+        if (marker == 0xD8 || marker == 0x01 ||
+            (marker >= 0xD0 && marker <= 0xD7)) continue;
+        if (marker == 0xDA || marker == 0xD9) break;
+        if (pos + 2 > n) break;
+        len = ((unsigned)buf[pos] << 8) | buf[pos + 1];
+        if (len < 2 || pos + len > n) break;
+
+        if (marker == 0xE1 && len >= 8 &&
+            memcmp(buf + pos + 2, "Exif\0\0", 6) == 0) {
+            size_t t = pos + 2 + 6;   /* TIFF 头 */
+            size_t base, dir, e;
+            int le;
+            unsigned short cnt, k;
+            uint32_t off;
+
+            if (t + 8 > n) break;
+            if (buf[t] == 'I' && buf[t + 1] == 'I') le = 1;
+            else if (buf[t] == 'M' && buf[t + 1] == 'M') le = 0;
+            else break;
+            base = t;
+            if (le)
+                off = (uint32_t)buf[t + 4] | ((uint32_t)buf[t + 5] << 8) |
+                      ((uint32_t)buf[t + 6] << 16) | ((uint32_t)buf[t + 7] << 24);
+            else
+                off = ((uint32_t)buf[t + 4] << 24) | ((uint32_t)buf[t + 5] << 16) |
+                      ((uint32_t)buf[t + 6] << 8) | (uint32_t)buf[t + 7];
+            dir = base + off;
+            if (dir + 2 > n) break;
+            cnt = le ? (unsigned short)(buf[dir] | (buf[dir + 1] << 8))
+                     : (unsigned short)((buf[dir] << 8) | buf[dir + 1]);
+            e = dir + 2;
+            for (k = 0; k < cnt; k++, e += 12) {
+                unsigned short tag, typ;
+                uint32_t count;
+                if (e + 12 > n) break;
+                tag = le ? (unsigned short)(buf[e] | (buf[e + 1] << 8))
+                         : (unsigned short)((buf[e] << 8) | buf[e + 1]);
+                if (tag != 0x0112) continue;
+                typ = le ? (unsigned short)(buf[e + 2] | (buf[e + 3] << 8))
+                         : (unsigned short)((buf[e + 2] << 8) | buf[e + 3]);
+                if (le)
+                    count = (uint32_t)buf[e + 4] | ((uint32_t)buf[e + 5] << 8) |
+                            ((uint32_t)buf[e + 6] << 16) | ((uint32_t)buf[e + 7] << 24);
+                else
+                    count = ((uint32_t)buf[e + 4] << 24) | ((uint32_t)buf[e + 5] << 16) |
+                            ((uint32_t)buf[e + 6] << 8) | (uint32_t)buf[e + 7];
+                if (typ == 3 && count == 1) {
+                    unsigned short val = le
+                        ? (unsigned short)(buf[e + 8] | (buf[e + 9] << 8))
+                        : (unsigned short)((buf[e + 8] << 8) | buf[e + 9]);
+                    if (val >= 1 && val <= 8) result = val;
+                }
+                break;
+            }
+            break;
+        }
+        pos += len;
+    }
+    free(buf);
+    return result;
+}
+
+/* 按 EXIF Orientation 旋转/镜像 RGBA 像素 (返回新缓冲, 原缓冲已释放) */
+static unsigned char *apply_exif_orientation(unsigned char *pix, int *w, int *h,
+                                             int orient)
+{
+    int ow = *w, oh = *h, nw = ow, nh = oh, x, y;
+    uint32_t *src = (uint32_t *)pix;
+    uint32_t *dst;
+
+    if (orient <= 1 || orient > 8) return pix;
+    if (orient >= 5) { nw = oh; nh = ow; }
+    dst = (uint32_t *)malloc((size_t)nw * nh * 4);
+    if (!dst) return pix;
+    for (y = 0; y < oh; y++) {
+        for (x = 0; x < ow; x++) {
+            int dx, dy;
+            switch (orient) {
+            case 2: dx = ow - 1 - x; dy = y; break;              /* 水平镜像 */
+            case 3: dx = ow - 1 - x; dy = oh - 1 - y; break;     /* 旋转 180 */
+            case 4: dx = x; dy = oh - 1 - y; break;              /* 垂直镜像 */
+            case 5: dx = y; dy = x; break;                       /* 转置 */
+            case 6: dx = oh - 1 - y; dy = x; break;              /* 顺时针 90 */
+            case 7: dx = oh - 1 - y; dy = ow - 1 - x; break;     /* 反转置 */
+            case 8: dx = y; dy = ow - 1 - x; break;              /* 逆时针 90 */
+            default: dx = x; dy = y; break;
+            }
+            dst[(size_t)dy * nw + dx] = src[(size_t)y * ow + x];
+        }
+    }
+    free(src);
+    *w = nw;
+    *h = nh;
+    return (unsigned char *)dst;
+}
+
+/* 只读图片头获取尺寸 (用于载入前估算内存), 失败返回 0 */
+static int image_info_w(const wchar_t *path, int *w, int *h)
+{
+    FILE *f = _wfopen(path, L"rb");
+    int comp = 0, ok;
+    if (!f) return 0;
+    ok = stbi_info_from_file(f, w, h, &comp);
+    fclose(f);
+    return ok;
+}
+
 /* stb_image 内部用 fopen (ANSI 代码页), 中文路径会打不开;
    这里统一用 _wfopen 打开, 再交给 stb 的 FILE* 接口 */
 static unsigned char *load_image_w(const wchar_t *path, int *w, int *h)
 {
     FILE *f = _wfopen(path, L"rb");
     unsigned char *d;
+    int orient;
     if (!f) return NULL;
     d = stbi_load_from_file(f, w, h, NULL, 4);
     fclose(f);
+    if (!d) return NULL;
+    orient = jpeg_exif_orientation(path);
+    if (orient > 1) d = apply_exif_orientation(d, w, h, orient);
     return d;
 }
 
@@ -594,11 +734,11 @@ static int write_jpg_libjpeg(const wchar_t *path, int w, int h,
     cinfo.comp_info[2].v_samp_factor = 1;
     /* 优化哈夫曼表只改变熵编码, 解码像素与标准表完全一致 */
     cinfo.optimize_coding = TRUE;
-#ifndef FQT_JPEG_BASELINE
-    /* 渐进式同样只改变熵编码顺序, 解码像素与 baseline 完全一致;
-       兼容极老解码器时可用 -DFQT_JPEG_BASELINE 关闭 */
-    jpeg_simple_progression(&cinfo);
-#endif
+    if (!g_jpeg_baseline) {
+        /* 渐进式同样只改变熵编码顺序, 解码像素与 baseline 完全一致;
+           顶栏「兼容 JPEG」可切换为 baseline */
+        jpeg_simple_progression(&cinfo);
+    }
     jpeg_start_compress(&cinfo, TRUE);
     while (cinfo.next_scanline < cinfo.image_height) {
         JSAMPROW row = (JSAMPROW)(rgb + (size_t)cinfo.next_scanline * (size_t)w * 3);
@@ -745,6 +885,8 @@ static int process_file(const wchar_t *inpath, const wchar_t *outpath,
 #define MAX_IMGS 2048
 #define CLIENT_W 720
 #define CLIENT_H 900
+#define MIN_CLIENT_W 480
+#define MIN_CLIENT_H 600
 #define THUMB 56
 #define SLOT (THUMB + 8)        /* 缩略图槽位间距 */
 #define STRIP_Y 704
@@ -826,6 +968,8 @@ static int g_prog_total = 0, g_prog_fail = 0;
 static int g_prog_is_load = 0;      /* 状态 2 的完成提示用“载入完成” */
 static int g_prog_is_save = 0;      /* 状态 2 的完成提示用“导出完成” */
 static volatile LONG g_prog_done = 0;
+static volatile LONG g_cancel = 0;          /* 用户按 Esc 请求取消 */
+static volatile LONG g_prog_canceled = 0;   /* 本次操作已取消 */
 
 /* 保存结果气泡: 显示在顶栏下方右侧空白区, 自动消失 (不弹窗、不响铃) */
 static wchar_t g_toast_text[512];
@@ -858,6 +1002,31 @@ static void save_use_default_path(void)
     if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_APP_KEY, 0, NULL, 0,
                         KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
         RegSetValueExW(k, L"DefaultSavePath", 0, REG_DWORD,
+                       (const BYTE *)&v, sizeof(v));
+        RegCloseKey(k);
+    }
+}
+
+/* “兼容 JPEG”(baseline) 开关: 状态缓存在注册表 */
+static void load_jpeg_baseline(void)
+{
+    HKEY k;
+    DWORD v = 0, sz = sizeof(v), type = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_APP_KEY, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(k, L"JpegBaseline", NULL, &type,
+                             (BYTE *)&v, &sz) == ERROR_SUCCESS && type == REG_DWORD)
+            g_jpeg_baseline = v ? 1 : 0;
+        RegCloseKey(k);
+    }
+}
+
+static void save_jpeg_baseline(void)
+{
+    HKEY k;
+    DWORD v = (DWORD)g_jpeg_baseline;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_APP_KEY, 0, NULL, 0,
+                        KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        RegSetValueExW(k, L"JpegBaseline", 0, REG_DWORD,
                        (const BYTE *)&v, sizeof(v));
         RegCloseKey(k);
     }
@@ -986,6 +1155,9 @@ typedef struct {
     ImgItem *tmp;                 /* 后台线程填充, UI 线程一次性提交 */
     int fail;
     wchar_t first_fail[MAX_PATH];
+    size_t budget;                /* 像素内存预算 (字节) */
+    size_t used;                  /* 已占用 (含列表内已有图片) */
+    int mem_skip;                 /* 因内存预算跳过的张数 */
 } LoadJob;
 
 static DWORD WINAPI load_worker(LPVOID p)
@@ -997,9 +1169,26 @@ static DWORD WINAPI load_worker(LPVOID p)
     if (job->tmp) {
         for (i = 0; i < job->n; i++) {
             ImgItem *it = &job->tmp[i];
-            int w, h;
+            int w, h, pw = 0, ph = 0;
             unsigned char *d;
+            size_t need;
+            if (g_cancel) {
+                int j;
+                for (j = i; j < job->n; j++) job->tmp[j].fail = 1;
+                InterlockedExchange(&g_prog_canceled, 1);
+                break;
+            }
             it->fail = 1;
+            /* 先用图片头估算内存, 超出预算直接跳过, 避免解码后 OOM */
+            if (job->budget && image_info_w(job->paths[i], &pw, &ph) &&
+                pw > 0 && ph > 0) {
+                need = (size_t)pw * (size_t)ph * 4;
+                if (need > job->budget || job->used + need > job->budget) {
+                    job->mem_skip++;
+                    InterlockedIncrement(&g_prog_done);
+                    continue;
+                }
+            }
             d = load_image_w(job->paths[i], &w, &h);
             if (!d) {
                 job->fail++;
@@ -1008,20 +1197,54 @@ static DWORD WINAPI load_worker(LPVOID p)
                     job->first_fail[MAX_PATH - 1] = 0;
                 }
             } else {
-                wcsncpy(it->path, job->paths[i], MAX_PATH - 1);
-                it->path[MAX_PATH - 1] = 0;
-                it->w = w; it->h = h;
-                /* 写时复制: 未处理时 pix 直接指向 orig, 省掉每图一份全尺寸副本 */
-                it->orig = (uint32_t *)d;
-                it->pix = it->orig;
-                it->thumb = NULL;
-                it->fail = 0;
+                need = (size_t)w * (size_t)h * 4;
+                if (job->budget && (need > job->budget ||
+                                    job->used + need > job->budget)) {
+                    free(d);
+                    job->mem_skip++;
+                } else {
+                    job->used += need;
+                    wcsncpy(it->path, job->paths[i], MAX_PATH - 1);
+                    it->path[MAX_PATH - 1] = 0;
+                    it->w = w; it->h = h;
+                    /* 写时复制: 未处理时 pix 直接指向 orig, 省掉每图一份全尺寸副本 */
+                    it->orig = (uint32_t *)d;
+                    it->pix = it->orig;
+                    it->thumb = NULL;
+                    it->fail = 0;
+                }
             }
             InterlockedIncrement(&g_prog_done);
         }
     }
     PostMessageW(g_hwnd, WM_LOADDONE, 0, (LPARAM)job);
     return 0;
+}
+
+/* 当前列表已占用的像素内存 (字节) */
+static size_t pixel_mem_bytes_current(void)
+{
+    size_t total = 0;
+    int i;
+    for (i = 0; i < g_count; i++) {
+        size_t n = (size_t)g_imgs[i].w * (size_t)g_imgs[i].h * 4;
+        if (g_imgs[i].orig) total += n;
+        if (g_imgs[i].pix && g_imgs[i].pix != g_imgs[i].orig) total += n;
+    }
+    return total;
+}
+
+/* 动态内存预算: 可用物理内存的一半, 上限 4GB, 下限 256MB */
+static size_t memory_budget_bytes(void)
+{
+    MEMORYSTATUSEX ms;
+    size_t b;
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return (size_t)1024 * 1024 * 1024;
+    b = (size_t)(ms.ullAvailPhys / 2);
+    if (b > (size_t)4 * 1024 * 1024 * 1024) b = (size_t)4 * 1024 * 1024 * 1024;
+    if (b < (size_t)256 * 1024 * 1024) b = (size_t)256 * 1024 * 1024;
+    return b;
 }
 
 /* 启动后台载入; 路径列表所有权移交 (收尾统一走 WM_LOADDONE) */
@@ -1034,12 +1257,16 @@ static void start_load(PathList *pl)
     if (!job) { free(pl->paths); pl->paths = NULL; return; }
     job->paths = pl->paths;
     job->n = pl->n;
+    job->budget = memory_budget_bytes();
+    job->used = pixel_mem_bytes_current();
     pl->paths = NULL; pl->n = 0;
 
     g_prog_total = job->n;
     g_prog_fail = 0;
     g_prog_is_load = 1;
     g_prog_is_save = 0;
+    InterlockedExchange(&g_cancel, 0);
+    InterlockedExchange(&g_prog_canceled, 0);
     InterlockedExchange(&g_prog_done, 0);
     g_prog_state = 3;   /* 载入中 */
     SetTimer(g_hwnd, TIMER_PROG, 100, NULL);
@@ -1105,6 +1332,11 @@ static int item_apply(ImgItem *it, int mode, const unsigned char *key,
             if (it->pix != it->orig) free(it->pix);   /* 像素与 orig 共用时保留原图 */
             it->pix = dst;
         }
+        /* 处理后释放原始像素缓冲, 还原时按需重新解码, 避免每图常驻两份全尺寸内存 */
+        if (it->orig && it->pix != it->orig) {
+            free(it->orig);
+            it->orig = NULL;
+        }
         /* 像素改变: 缩略图缓存失效 (预览缓存由 pix 指针比较自动失效) */
         if (it->thumb) { DeleteObject(it->thumb); it->thumb = NULL; }
     } else free(dst);
@@ -1146,18 +1378,71 @@ static int item_is_pristine(const ImgItem *it)
     return memcmp(it->pix, it->orig, (size_t)it->w * it->h * 4) == 0;
 }
 
+/* 处理完成后 orig 会被释放; 还原时按需重新解码源文件 */
+static int ensure_orig(ImgItem *it)
+{
+    int w = 0, h = 0;
+    unsigned char *d;
+    if (it->orig) return 1;
+    d = load_image_w(it->path, &w, &h);
+    if (!d || w != it->w || h != it->h) {
+        if (d) free(d);
+        return 0;
+    }
+    it->orig = (uint32_t *)d;
+    return 1;
+}
+
+/* 在目标目录生成唯一临时文件名, 保存成功后原子替换目标, 避免失败时破坏已有文件 */
+static int make_temp_path(const wchar_t *path, wchar_t *tmp, int cap)
+{
+    wchar_t dir[MAX_PATH];
+    const wchar_t *bs = wcsrchr(path, L'\\');
+    if (bs) {
+        size_t n = (size_t)(bs - path);
+        if (n >= (size_t)cap - 40) return 0;
+        wcsncpy(dir, path, n);
+        dir[n] = 0;
+        if (!dir[0]) { dir[0] = L'\\'; dir[1] = 0; }
+    } else {
+        wcscpy(dir, L".");
+    }
+    return GetTempFileNameW(dir, L"fqt", 0, tmp) != 0;
+}
+
 static int save_image_file(const wchar_t *path, const ImgItem *it, int jpg)
 {
+    wchar_t tmp[MAX_PATH];
+    int ok = 0;
+
     /* 未处理过(含已还原/解混淆回到原图)且目标格式与源文件一致: 直接复制原文件.
        避免 q95 重编码导致文件变大、画质损失和额外的全图编码内存. */
+    if (make_temp_path(path, tmp, MAX_PATH)) {
+        if (item_is_pristine(it) && path_has_ext(it->path, jpg ? L"jpg" : L"png"))
+            ok = CopyFileW(it->path, tmp, FALSE) ? 1 : 0;
+        if (!ok) {
+            if (jpg) ok = write_jpg_w(tmp, it->w, it->h, it->pix);
+            else ok = write_png_w(tmp, it->w, it->h, it->pix);
+        }
+        if (ok) {
+            if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                ok = 0;
+        }
+        if (!ok) DeleteFileW(tmp);
+        if (ok) touch_file_now(path);
+        return ok;
+    }
+
+    /* 临时文件都建不了时退回直接写 (例如目标目录权限异常) */
     if (item_is_pristine(it) && path_has_ext(it->path, jpg ? L"jpg" : L"png")) {
         if (CopyFileW(it->path, path, FALSE)) {
             touch_file_now(path);
             return 1;
         }
     }
-    if (jpg) return write_jpg_w(path, it->w, it->h, it->pix);
-    return write_png_w(path, it->w, it->h, it->pix);
+    if (jpg) ok = write_jpg_w(path, it->w, it->h, it->pix);
+    else ok = write_png_w(path, it->w, it->h, it->pix);
+    return ok;
 }
 
 /* ---- 大批量导出异步化 (后台线程保存 + 进度提示, 避免 UI 卡死) ---- */
@@ -1168,6 +1453,7 @@ typedef struct {
     wchar_t folder[MAX_PATH];
     int ok, fail;
     int renamed;                /* 因同名而自动改名的文件数 */
+    int canceled;               /* 用户取消 */
 } SaveJob;
 
 static int path_exists_w(const wchar_t *p)
@@ -1247,6 +1533,7 @@ static DWORD WINAPI save_worker(LPVOID p)
     for (i = 0; i < job->n; i++) {
         wchar_t base[MAX_PATH], name[MAX_PATH], first[MAX_PATH];
         const wchar_t *ext = job->jpg ? L"jpg" : L"png";
+        if (g_cancel) { job->canceled = 1; break; }
         save_base_name(&g_imgs[i], base, MAX_PATH);
         swprintf(first, MAX_PATH, L"%ls\\%ls.%ls", job->folder, base, ext);
         unique_path(name, MAX_PATH, job->folder, base, ext);
@@ -1267,6 +1554,8 @@ static void start_save(SaveJob *job)
     g_prog_fail = 0;
     g_prog_is_load = 0;
     g_prog_is_save = 1;
+    InterlockedExchange(&g_cancel, 0);
+    InterlockedExchange(&g_prog_canceled, 0);
     InterlockedExchange(&g_prog_done, 0);
     g_prog_state = 4;   /* 导出中 */
     SetTimer(g_hwnd, TIMER_PROG, 100, NULL);
@@ -1380,8 +1669,9 @@ static void show_about(HWND hwnd)
         L"6. 除空间曲线混淆外，其余模式共用「密钥」框（默认 0.666，须用相同密钥还原）；"
         L"PE1/PE2 模式的密钥须为 0~1 之间的小数\n"
         L"7. 右上角「线程」可选择处理图片时使用的线程数（全部/一半/单线程），"
-        L"批量处理多张图片时生效\n"
-        L"8. 效果预览：鼠标移到预览区，滚轮上下滚动可放大/缩小（以鼠标位置为中心，20%~800%）\n"
+        L"批量处理多张图片时生效；处理/载入/导出中按 Esc 可取消\n"
+        L"8. 效果预览：鼠标移到预览区，滚轮上下滚动可放大/缩小（20%~800%）；"
+        L"顶栏「兼容 JPEG」可切换 baseline 编码，增强旧软件兼容性\n"
         L"9. 命令行用法: xiaofanqie.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]\n\n"
         L"算法来自于网络，仅限于技术学习使用",
         L"帮助", MB_ICONINFORMATION | MB_OK);
@@ -1468,6 +1758,7 @@ static DWORD WINAPI proc_worker(LPVOID p)
     RandState rs;
     int i, rc;
     for (i = a->i0; i < a->i1; i++) {
+        if (g_cancel) break;
         rc = item_apply(&g_imgs[i], a->mode, a->key, a->keylen,
                         a->param, a->reverse, &rs);
         g_imgs[i].fail = (rc != 0);
@@ -1477,15 +1768,23 @@ static DWORD WINAPI proc_worker(LPVOID p)
     return 0;
 }
 
-typedef struct { int i0, i1; } RestoreArgs;
+typedef struct { int i0, i1, fail; } RestoreArgs;
 
 static DWORD WINAPI restore_worker(LPVOID p)
 {
     RestoreArgs *a = (RestoreArgs *)p;
     int i;
     for (i = a->i0; i < a->i1; i++) {
+        if (g_cancel) break;
+        if (!ensure_orig(&g_imgs[i])) {
+            /* 源文件已移动/删除, 无法重新解码原图 */
+            g_imgs[i].fail = 1;
+            a->fail++;
+            InterlockedIncrement(&g_prog_done);
+            continue;
+        }
         /* 直接丢弃处理后的缓冲并回指原始像素, 无需 memcpy 且立即释放内存 */
-        if (g_imgs[i].pix && g_imgs[i].orig && g_imgs[i].pix != g_imgs[i].orig) {
+        if (g_imgs[i].pix && g_imgs[i].pix != g_imgs[i].orig) {
             free(g_imgs[i].pix);
             g_imgs[i].pix = g_imgs[i].orig;
         }
@@ -1559,8 +1858,12 @@ static DWORD WINAPI batch_supervisor(LPVOID p)
     int i;
     run_threaded(j->T, j->is_restore ? restore_worker : proc_worker,
                  j->aa, j->argsz);
+    if (g_cancel) InterlockedExchange(&g_prog_canceled, 1);
     j->ms = GetTickCount() - t0;
-    if (!j->is_restore) {
+    if (j->is_restore) {
+        RestoreArgs *aa = (RestoreArgs *)j->aa;
+        for (i = 0; i < j->T; i++) j->fail += aa[i].fail;
+    } else {
         ProcArgs *aa = (ProcArgs *)j->aa;
         for (i = 0; i < j->T; i++) j->fail += aa[i].fail;
     }
@@ -1599,6 +1902,8 @@ static int start_batch(int is_restore, int mode, int reverse,
     g_prog_fail = 0;
     g_prog_is_load = 0;
     g_prog_is_save = 0;
+    InterlockedExchange(&g_cancel, 0);
+    InterlockedExchange(&g_prog_canceled, 0);
     InterlockedExchange(&g_prog_done, 0);
     g_prog_state = 1;
     SetTimer(g_hwnd, TIMER_PROG, 100, NULL);
@@ -1653,7 +1958,9 @@ static void op_process(int reverse, int all)
         g_prog_is_load = 0;
         g_prog_is_save = 0;
         g_prog_total = 1;
-        InterlockedExchange(&g_prog_done, 0);
+        InterlockedExchange(&g_cancel, 0);
+    InterlockedExchange(&g_prog_canceled, 0);
+    InterlockedExchange(&g_prog_done, 0);
         repaint_status();
         rc = item_apply(&g_imgs[g_cur], mode, key, keylen, param,
                         reverse, &rs);
@@ -1685,14 +1992,23 @@ static void op_restore(int all)
     if (g_count == 0 || ui_busy()) return;
     if (all) {
         start_batch(1, 0, 0, NULL, 0, 0.0);
-    } else if (g_cur >= 0 && g_imgs[g_cur].orig) {
+    } else if (g_cur >= 0) {
         t0 = GetTickCount();
         g_prog_state = 1;
         g_prog_is_load = 0;
         g_prog_is_save = 0;
         g_prog_total = 1;
-        InterlockedExchange(&g_prog_done, 0);
+        InterlockedExchange(&g_cancel, 0);
+    InterlockedExchange(&g_prog_canceled, 0);
+    InterlockedExchange(&g_prog_done, 0);
         repaint_status();
+        if (!ensure_orig(&g_imgs[g_cur])) {
+            g_prog_state = 2;
+            g_prog_fail = 1;
+            refresh_ui();
+            show_toast(L"无法读取原图，还原失败", 1);
+            return;
+        }
         if (g_imgs[g_cur].pix != g_imgs[g_cur].orig) {
             free(g_imgs[g_cur].pix);
             g_imgs[g_cur].pix = g_imgs[g_cur].orig;   /* 回指原图, 释放处理缓冲 */
@@ -2056,6 +2372,31 @@ static void paint_all(HWND hwnd, HDC hdc, const RECT *rcPaint)
         DrawTextW(mdc, L"线程", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         rc.left = cr.right - LX(110); rc.right = cr.right - LX(20);
         DrawTextW(mdc, L"帮助", -1, &rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        /* “兼容 JPEG”开关 (默认路径左侧), baseline 模式显示绿色 ✓ */
+        {
+            const wchar_t *label = L"兼容 JPEG";
+            RECT rb;
+            rb.left = cr.right - LX(520); rb.right = cr.right - LX(380);
+            rb.top = 0; rb.bottom = LY(48);
+            SetTextColor(mdc, RGB(230, 230, 236));
+            DrawTextW(mdc, label, -1, &rb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (g_jpeg_baseline) {
+                SIZE sz;
+                int cx, tx;
+                GetTextExtentPoint32W(mdc, label, (int)wcslen(label), &sz);
+                cx = (rb.left + rb.right) / 2;
+                tx = cx + sz.cx / 2 + LX(6);
+                {
+                    RECT rk;
+                    rk.left = tx; rk.right = tx + LX(20);
+                    rk.top = 0; rk.bottom = LY(48);
+                    SetTextColor(mdc, RGB(76, 175, 80));
+                    DrawTextW(mdc, L"✓", -1, &rk,
+                              DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+            SetTextColor(mdc, RGB(255, 255, 255));
+        }
         /* “使用默认路径保存”开关 (线程左侧), 启用时右侧显示绿色 ✓ */
         {
             const wchar_t *label = L"使用默认路径保存";
@@ -2088,12 +2429,20 @@ static void paint_all(HWND hwnd, HDC hdc, const RECT *rcPaint)
     /* 状态行: 处理中/完成时显示进度 */
     rc.left = 0; rc.right = cr.right; rc.top = LY(56); rc.bottom = LY(96);
     if (!rcPaint || IntersectRect(&rc, &rc, rcPaint)) {
-        if (g_prog_state == 1)
-            swprintf(line1, 160, L"处理中 %ld/%d", g_prog_done, g_prog_total);
-        else if (g_prog_state == 3)
-            swprintf(line1, 160, L"载入中 %ld/%d", g_prog_done, g_prog_total);
-        else if (g_prog_state == 4)
-            swprintf(line1, 160, L"导出中 %ld/%d", g_prog_done, g_prog_total);
+        if (g_prog_state == 1) {
+            if (g_cancel) swprintf(line1, 160, L"正在取消…");
+            else swprintf(line1, 160, L"处理中 %ld/%d（按 Esc 取消）",
+                          g_prog_done, g_prog_total);
+        } else if (g_prog_state == 3) {
+            if (g_cancel) swprintf(line1, 160, L"正在取消…");
+            else swprintf(line1, 160, L"载入中 %ld/%d（按 Esc 取消）",
+                          g_prog_done, g_prog_total);
+        } else if (g_prog_state == 4) {
+            if (g_cancel) swprintf(line1, 160, L"正在取消…");
+            else swprintf(line1, 160, L"导出中 %ld/%d（按 Esc 取消）",
+                          g_prog_done, g_prog_total);
+        } else if (g_prog_state == 2 && g_prog_canceled)
+            swprintf(line1, 160, L"已取消: %ld/%d", g_prog_done, g_prog_total);
         else if (g_prog_state == 2 && g_prog_is_save && g_prog_fail > 0)
             swprintf(line1, 160, L"导出完成: %d/%d, 导出失败 %d 张",
                      g_prog_total - g_prog_fail, g_prog_total, g_prog_fail);
@@ -2392,6 +2741,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         g_hwnd = hwnd;
         load_use_default_path();   /* 恢复上次的“使用默认路径保存”开关 */
+        load_jpeg_baseline();      /* 恢复“兼容 JPEG”(baseline) 开关 */
         recreate_fonts();
 
         g_combo = CreateWindowW(L"COMBOBOX", L"",
@@ -2465,6 +2815,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             show_thread_menu(hwnd); return 0;
         }
         if (y < 48 && x >= CLIENT_W - 110) { show_about(hwnd); return 0; }
+        /* “兼容 JPEG”开关 */
+        if (y < 48 && x >= CLIENT_W - 520 && x < CLIENT_W - 380) {
+            g_jpeg_baseline = !g_jpeg_baseline;
+            save_jpeg_baseline();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         /* “使用默认路径保存”开关 */
         if (y < 48 && x >= CLIENT_W - 380 && x < CLIENT_W - 200) {
             RECT tr;
@@ -2582,7 +2939,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (noy < ah - ndh) noy = ah - ndh;
                 g_zoom_pan_y = (int)noy;
             }
-            InvalidateRect(hwnd, &outer, FALSE);
+            InvalidateRect(hwnd, NULL, FALSE);   /* 同时刷新状态行的缩放百分比 */
         }
         return 0;
     }
@@ -2591,7 +2948,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
     case WM_GETMINMAXINFO: {
         MINMAXINFO *m = (MINMAXINFO *)lp;
-        RECT r = { 0, 0, CLIENT_W, CLIENT_H };
+        RECT r = { 0, 0, MIN_CLIENT_W, MIN_CLIENT_H };
         AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
         m->ptMinTrackSize.x = r.right - r.left;
         m->ptMinTrackSize.y = r.bottom - r.top;
@@ -2642,7 +2999,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 free(job->tmp);
             }
-            g_prog_fail += job->fail;
+            g_prog_fail += job->fail + job->mem_skip;
             if (g_cur < 0 && g_count > 0) g_cur = 0;
             if (job->fail > 0) {
                 wchar_t msg[MAX_PATH + 80];
@@ -2651,6 +3008,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                          job->fail, job->first_fail);
                 MessageBoxW(hwnd, msg, L"部分图片载入失败",
                             MB_ICONWARNING | MB_OK);
+            }
+            if (job->mem_skip > 0) {
+                wchar_t msg[256];
+                swprintf(msg, 256,
+                         L"可用内存不足，已跳过 %d 张图片\n建议减少单次导入数量，或分多次处理",
+                         job->mem_skip);
+                MessageBoxW(hwnd, msg, L"内存不足", MB_ICONWARNING | MB_OK);
             }
             free(job->paths);
             free(job);
@@ -2665,12 +3029,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (job) {
             wchar_t msg[256], leaf[MAX_PATH];
             const wchar_t *p;
+            int canceled = job->canceled || g_cancel;
             g_prog_fail = job->fail;
+            if (canceled) InterlockedExchange(&g_prog_canceled, 1);
             p = wcsrchr(job->folder, L'\\');
             wcsncpy(leaf, p ? p + 1 : job->folder, MAX_PATH - 1);
             leaf[MAX_PATH - 1] = 0;
             if (wcslen(leaf) > 16) { leaf[15] = L'…'; leaf[16] = 0; }
-            if (job->fail > 0 && job->renamed > 0)
+            if (canceled)
+                swprintf(msg, 256, L"已取消: 已保存 %d/%d 张", job->ok, job->n);
+            else if (job->fail > 0 && job->renamed > 0)
                 swprintf(msg, 256, L"已保存 %d/%d 张\n%d 张失败 · %d 个重命名",
                          job->ok, job->n, job->fail, job->renamed);
             else if (job->fail > 0)
@@ -2688,7 +3056,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     wcscpy(msg + l + 1, leaf);
                 }
             }
-            show_toast(msg, job->fail > 0);
+            show_toast(msg, canceled ? 1 : (job->fail > 0));
             free(job);
         }
         g_prog_state = 2;   /* 状态行显示“导出完成: n/N[, 导出失败 f 张]” */
@@ -2717,6 +3085,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             free(j->aa);
             free(j);
         }
+        if (g_prog_canceled) show_toast(L"已取消处理", 1);
         g_prog_state = 2;
         g_prog_is_load = 0;
         g_prog_is_save = 0;
@@ -2967,6 +3336,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdline, int show)
         RECT r;
         int w = CLIENT_W, h = CLIENT_H;
 
+        /* 小屏幕/低分辨率: 按工作区等比缩小初始窗口, 避免底部按钮跑到屏幕外 */
+        {
+            RECT wa;
+            if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+                int availw = wa.right - wa.left - 40;
+                int availh = wa.bottom - wa.top - 40;
+                double s = 1.0;
+                if (availw > 0 && (double)w * s > availw) s = (double)availw / w;
+                if (availh > 0 && (double)h * s > availh) s = (double)availh / h;
+                if (s < (double)MIN_CLIENT_W / CLIENT_W)
+                    s = (double)MIN_CLIENT_W / CLIENT_W;
+                w = (int)(CLIENT_W * s + 0.5);
+                h = (int)(CLIENT_H * s + 0.5);
+            }
+        }
+
         ZeroMemory(&wc, sizeof(wc));
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = WndProc;
@@ -3004,7 +3389,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdline, int show)
         }
         if (argv) LocalFree(argv);
 
-        while (GetMessageW(&msg, NULL, 0, 0)) {
+        while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+            /* 处理/载入/导出中按 Esc 取消 */
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && ui_busy()) {
+                InterlockedExchange(&g_cancel, 1);
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
