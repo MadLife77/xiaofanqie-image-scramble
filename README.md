@@ -8,7 +8,7 @@
 - 支持批量导入最多 2048 张图片，后台线程载入 / 导出，界面全程不卡顿
 - 支持中文路径、拖拽导入、窗口自由缩放
 
-**[⬇ 下载最新版 xiaofanqie.exe](https://github.com/MadLife77/xiaofanqie-image-scramble/releases/latest)**　|　直接运行，无需安装，提供三端运行方案，apk，html,exe.
+**[⬇ 下载最新版 xiaofanqie.exe](https://github.com/MadLife77/xiaofanqie-image-scramble/releases/latest)**　|　直接运行，无需安装，提供三端运行方案，Apk，Html,EXE.
 
 ![主界面](docs/screenshot.png)
 
@@ -133,7 +133,7 @@ src\mkico.exe src\icon.jpg src\app.ico
 本程序的空间曲线混淆已与常见的希尔伯特曲线（`gilbert2d` + 黄金比例偏移）实现逐像素对齐。如果旧版本软件生成的混淆图无法还原，请用同一版本重新混淆。
 
 **2. 为什么空间曲线混淆保存的是 JPG 而不是 PNG？**
-参考站点（`tj.qdqqd.com/tphx`）的「小番茄混淆」与本程序算法完全一致（Gilbert 曲线 + 黄金比例偏移的像素置换），但它保存的是**无损 PNG**（`toDataURL()`，文件名 `.png`）。对混淆后的噪声图，PNG 体积反而更大：同一张 8 KB 测试图，参考站式 PNG 约 67 KB；本程序改用 libjpeg-turbo（质量 95、4:4:4、优化哈夫曼 + 渐进式）后约 **26.4 KB**（baseline 兼容模式约 27.4 KB），约为参考站点的 2.5 分之一。
+保存**无损 PNG**（文件名 `.png`）。对混淆后的噪声图，PNG 体积反而更大：同一张 8 KB 测试图，参考 PNG 约 67 KB；本程序改用 libjpeg-turbo（质量 95、4:4:4、优化哈夫曼 + 渐进式）后约 **26.4 KB**（baseline 兼容模式约 27.4 KB），约为参考站点的 2.5 分之一。
 JPG 是有损压缩，混淆后的图再次解混淆无法逐字节恢复原文件；需要无损往返时，可在单张「存本图」时把扩展名改为 `.png`（批量导出固定按模式格式）。
 JPG 编码现使用 libjpeg-turbo 3.1.2：优化哈夫曼表只改变熵编码，渐进式与 baseline 的解码像素完全一致。实测混淆图：测试小图 29.6 KB → 26.4 KB（−10.5%），真实 4K 照片约 −5%，截图约 −13%。极老解码器若无法读取渐进式 JPEG，可用编译参数 `-DFQT_JPEG_BASELINE` 得到兼容性最大的 baseline 版本。
 曾经把质量降到 85（约 16 KB / 9 KB）来减小体积，但会降低跨工具解码后的还原质量，现已恢复为质量 95（4:4:4，不缩减色度）。如需自行调整，可用编译参数 `-DJPG_SAVE_QUALITY=n`。
