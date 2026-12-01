@@ -1093,7 +1093,7 @@ static void sync_scroll(void)
 {
     SCROLLINFO si;
     if (!g_scroll) return;
-    ShowWindow(g_scroll, strip_max_scroll() > 0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_scroll, g_count > 1 ? SW_SHOW : SW_HIDE);
     ZeroMemory(&si, sizeof(si));
     si.cbSize = sizeof(si);
     si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
@@ -1162,7 +1162,7 @@ static void show_about(HWND hwnd)
         L"空间曲线混淆使用 jpg 为保存格式以大幅减小图片大小，其他混淆 png 格式不变。\n\n"
         L"使用帮助：\n"
         L"1. 有多张图片时可点击底部缩略图切换图片；缩略图较多时可按住缩略图栏左右滑动，"
-        L"或拖动下方滚动条浏览，末尾的 + 块可继续添加图片\n"
+        L"或拖动下方滚动条浏览（两端箭头可切换上一张/下一张），末尾的 + 块可继续添加图片\n"
         L"2. 上传图片：点击「添加图片」按钮上传图片，可多选；也可点缩略图栏的 + 按钮，"
         L"或直接把图片文件拖入窗口\n"
         L"3. 混淆/解混淆：点击对应按钮\n"
@@ -1738,22 +1738,7 @@ static void draw_image_fit(HDC hdc, const ImgItem *it, const RECT *area)
     DeleteDC(mdc);
 }
 
-/* 滚动条两侧的 上一张/下一张 按钮 */
-static void draw_scroll_arrow(HDC hdc, RECT r, const wchar_t *glyph)
-{
-    HBRUSH br = CreateSolidBrush(RGB(232, 232, 238));
-    HFONT of;
-    FillRect(hdc, &r, br);
-    DeleteObject(br);
-    br = CreateSolidBrush(RGB(190, 190, 200));
-    FrameRect(hdc, &r, br);
-    DeleteObject(br);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, RGB(70, 70, 80));
-    of = (HFONT)SelectObject(hdc, g_font_small);
-    DrawTextW(hdc, glyph, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(hdc, of);
-}
+/* 滚动条两端的箭头按钮改为 上一张/下一张 切换 (见 WM_HSCROLL) */
 
 static COLORREF btn_color(int id)
 {
@@ -2016,18 +2001,6 @@ static void paint_all(HWND hwnd, HDC hdc, const RECT *rcPaint)
         }
     }
 
-    /* 滚动条两侧的 上一张 / 下一张 按钮 */
-    {
-        RECT lr, rr, tr;
-        lr.left = LX(STRIP_X); lr.right = LX(STRIP_X + 26);
-        lr.top = LY(SCROLL_Y); lr.bottom = LY(SCROLL_Y + 14);
-        rr.left = LX(STRIP_X + STRIP_W - 26); rr.right = LX(STRIP_X + STRIP_W);
-        rr.top = lr.top; rr.bottom = lr.bottom;
-        if (!rcPaint || IntersectRect(&tr, &lr, rcPaint))
-            draw_scroll_arrow(mdc, lr, L"<");
-        if (!rcPaint || IntersectRect(&tr, &rr, rcPaint))
-            draw_scroll_arrow(mdc, rr, L">");
-    }
 
     SelectObject(mdc, of);
     BitBlt(hdc, 0, 0, cr.right, cr.bottom, mdc, 0, 0, SRCCOPY);
@@ -2089,8 +2062,8 @@ static void layout_children(HWND hwnd)
     if (g_btn_add)
         SetWindowPos(g_btn_add, NULL, LX(250), LY(430), LX(220), LY(56), swp);
     if (g_scroll)
-        SetWindowPos(g_scroll, NULL, LX(STRIP_X + 28), LY(SCROLL_Y),
-                     LX(STRIP_W - 56), LY(14), swp);
+        SetWindowPos(g_scroll, NULL, LX(STRIP_X), LY(SCROLL_Y),
+                     LX(STRIP_W), LY(14), swp);
 }
 
 /* 返回图片下标; -1 = “+”添加块; -2 = 不在缩略图上 */
@@ -2157,7 +2130,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* 缩略图栏下方的水平滚动条 (替代原翻页箭头) */
         g_scroll = CreateWindowW(L"SCROLLBAR", L"",
                       WS_CHILD | SBS_HORZ,
-                      LX(STRIP_X + 28), LY(SCROLL_Y), LX(STRIP_W - 56), LY(14),
+                      LX(STRIP_X), LY(SCROLL_Y), LX(STRIP_W), LY(14),
                       hwnd, (HMENU)140, NULL, NULL);
 
         {
@@ -2210,13 +2183,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             tr.top = 0; tr.bottom = LY(48);
             InvalidateRect(hwnd, &tr, FALSE);
             return 0;
-        }
-        /* 滚动条两侧: 上一张 / 下一张 */
-        if (y >= SCROLL_Y && y <= SCROLL_Y + 14) {
-            if (x >= STRIP_X && x < STRIP_X + 26) { select_step(-1); return 0; }
-            if (x >= STRIP_X + STRIP_W - 26 && x < STRIP_X + STRIP_W) {
-                select_step(1); return 0;
-            }
         }
         /* 缩略图栏: 按下先记起点, 移动阈值内视为点击, 超过则进入拖动滚动 */
         if (!ui_busy() && g_count > 0 &&
@@ -2456,8 +2422,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SCROLLINFO si;
             int old = g_scroll_px;
             switch (LOWORD(wp)) {
-            case SB_LINELEFT:  g_scroll_px -= SLOT / 2; break;
-            case SB_LINERIGHT: g_scroll_px += SLOT / 2; break;
+            case SB_LINELEFT:  select_step(-1); return 0;   /* 左箭头: 上一张 */
+            case SB_LINERIGHT: select_step(1);  return 0;   /* 右箭头: 下一张 */
             case SB_PAGELEFT:  g_scroll_px -= STRIP_W; break;
             case SB_PAGERIGHT: g_scroll_px += STRIP_W; break;
             case SB_THUMBTRACK:
