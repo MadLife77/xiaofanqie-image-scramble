@@ -18,6 +18,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commdlg.h>
+
+#define APP_VERSION L"3.0.0"
+
 #include <shellapi.h>
 #include <shlobj.h>
 #include <stdio.h>
@@ -641,17 +644,6 @@ static unsigned char *apply_exif_orientation(unsigned char *pix, int *w, int *h,
     return (unsigned char *)dst;
 }
 
-/* 只读图片头获取尺寸 (用于载入前估算内存), 失败返回 0 */
-static int image_info_w(const wchar_t *path, int *w, int *h)
-{
-    FILE *f = _wfopen(path, L"rb");
-    int comp = 0, ok;
-    if (!f) return 0;
-    ok = stbi_info_from_file(f, w, h, &comp);
-    fclose(f);
-    return ok;
-}
-
 /* stb_image 内部用 fopen (ANSI 代码页), 中文路径会打不开;
    这里统一用 _wfopen 打开, 再交给 stb 的 FILE* 接口 */
 static unsigned char *load_image_w(const wchar_t *path, int *w, int *h)
@@ -915,6 +907,7 @@ static int process_file(const wchar_t *inpath, const wchar_t *outpath,
 
 /* ---- 窗口缩放: 设计尺寸 720x900, 实际窗口等比放大 (最小=设计尺寸) ---- */
 static double g_sx = 1.0, g_sy = 1.0;
+static UINT g_dpi = 96;   /* 系统/窗口 DPI, 用于初始窗口与最小尺寸 */
 #define LX(x) ((int)((x) * g_sx + 0.5))
 #define LY(y) ((int)((y) * g_sy + 0.5))
 /* 物理坐标 -> 逻辑坐标 (命中测试用) */
@@ -1149,6 +1142,8 @@ static int pathlist_add(PathList *pl, const wchar_t *path)
     return 0;
 }
 
+static int thread_count(void);
+
 typedef struct {
     int n;
     wchar_t (*paths)[MAX_PATH];
@@ -1158,65 +1153,99 @@ typedef struct {
     size_t budget;                /* 像素内存预算 (字节) */
     size_t used;                  /* 已占用 (含列表内已有图片) */
     int mem_skip;                 /* 因内存预算跳过的张数 */
+    CRITICAL_SECTION cs;          /* 保护 used/mem_skip/fail/first_fail */
 } LoadJob;
+
+typedef struct {
+    LoadJob *job;
+    int i0, i1;
+} LoadThreadArgs;
+
+static DWORD WINAPI load_thread(LPVOID p)
+{
+    LoadThreadArgs *a = (LoadThreadArgs *)p;
+    LoadJob *job = a->job;
+    int i;
+    for (i = a->i0; i < a->i1; i++) {
+        ImgItem *it = &job->tmp[i];
+        int w = 0, h = 0;
+        unsigned char *d;
+        size_t need;
+        if (g_cancel) break;
+        d = load_image_w(job->paths[i], &w, &h);
+        if (!d) {
+            InterlockedIncrement((LONG *)&job->fail);
+            EnterCriticalSection(&job->cs);
+            if (!job->first_fail[0]) {
+                wcsncpy(job->first_fail, job->paths[i], MAX_PATH - 1);
+                job->first_fail[MAX_PATH - 1] = 0;
+            }
+            LeaveCriticalSection(&job->cs);
+            it->fail = 1;
+        } else {
+            need = (size_t)w * (size_t)h * 4;
+            EnterCriticalSection(&job->cs);
+            if (job->budget && (need > job->budget ||
+                                job->used + need > job->budget)) {
+                job->mem_skip++;
+                LeaveCriticalSection(&job->cs);
+                free(d);
+                it->fail = 1;
+            } else {
+                job->used += need;
+                LeaveCriticalSection(&job->cs);
+                wcsncpy(it->path, job->paths[i], MAX_PATH - 1);
+                it->path[MAX_PATH - 1] = 0;
+                it->w = w; it->h = h;
+                /* 写时复制: 未处理时 pix 直接指向 orig, 省掉每图一份全尺寸副本 */
+                it->orig = (uint32_t *)d;
+                it->pix = it->orig;
+                it->thumb = NULL;
+                it->fail = 0;
+            }
+        }
+        InterlockedIncrement(&g_prog_done);
+    }
+    return 0;
+}
 
 static DWORD WINAPI load_worker(LPVOID p)
 {
     LoadJob *job = (LoadJob *)p;
-    int i;
+    HANDLE th[256];
+    LoadThreadArgs args[256];
+    int i, T, base, rem, pos;
+
     job->tmp = (ImgItem *)calloc((size_t)job->n, sizeof(ImgItem));
-    if (!job->tmp) job->fail = job->n;   /* 内存不足: 全部视为载入失败 */
-    if (job->tmp) {
-        for (i = 0; i < job->n; i++) {
-            ImgItem *it = &job->tmp[i];
-            int w, h, pw = 0, ph = 0;
-            unsigned char *d;
-            size_t need;
-            if (g_cancel) {
-                int j;
-                for (j = i; j < job->n; j++) job->tmp[j].fail = 1;
-                InterlockedExchange(&g_prog_canceled, 1);
-                break;
-            }
-            it->fail = 1;
-            /* 先用图片头估算内存, 超出预算直接跳过, 避免解码后 OOM */
-            if (job->budget && image_info_w(job->paths[i], &pw, &ph) &&
-                pw > 0 && ph > 0) {
-                need = (size_t)pw * (size_t)ph * 4;
-                if (need > job->budget || job->used + need > job->budget) {
-                    job->mem_skip++;
-                    InterlockedIncrement(&g_prog_done);
-                    continue;
-                }
-            }
-            d = load_image_w(job->paths[i], &w, &h);
-            if (!d) {
-                job->fail++;
-                if (!job->first_fail[0]) {
-                    wcsncpy(job->first_fail, job->paths[i], MAX_PATH - 1);
-                    job->first_fail[MAX_PATH - 1] = 0;
-                }
-            } else {
-                need = (size_t)w * (size_t)h * 4;
-                if (job->budget && (need > job->budget ||
-                                    job->used + need > job->budget)) {
-                    free(d);
-                    job->mem_skip++;
-                } else {
-                    job->used += need;
-                    wcsncpy(it->path, job->paths[i], MAX_PATH - 1);
-                    it->path[MAX_PATH - 1] = 0;
-                    it->w = w; it->h = h;
-                    /* 写时复制: 未处理时 pix 直接指向 orig, 省掉每图一份全尺寸副本 */
-                    it->orig = (uint32_t *)d;
-                    it->pix = it->orig;
-                    it->thumb = NULL;
-                    it->fail = 0;
-                }
-            }
-            InterlockedIncrement(&g_prog_done);
-        }
+    if (!job->tmp) {
+        job->fail = job->n;
+        PostMessageW(g_hwnd, WM_LOADDONE, 0, (LPARAM)job);
+        return 0;
     }
+    InitializeCriticalSection(&job->cs);
+    T = thread_count();
+    if (T > job->n) T = job->n;
+    if (T < 1) T = 1;
+    if (T > 256) T = 256;
+    base = job->n / T;
+    rem = job->n % T;
+    pos = 0;
+    for (i = 0; i < T; i++) {
+        int cnt = base + (i < rem ? 1 : 0);
+        args[i].job = job;
+        args[i].i0 = pos;
+        args[i].i1 = pos + cnt;
+        pos += cnt;
+        th[i] = CreateThread(NULL, 0, load_thread, &args[i], 0, NULL);
+        if (!th[i]) load_thread(&args[i]);
+    }
+    for (i = 0; i < T; i++) if (th[i]) WaitForSingleObject(th[i], INFINITE);
+    for (i = 0; i < T; i++) if (th[i]) CloseHandle(th[i]);
+    DeleteCriticalSection(&job->cs);
+    if (g_cancel) InterlockedExchange(&g_prog_canceled, 1);
+    /* 取消或被跳过而未解码的槽位标记失败, 避免提交空指针 */
+    for (i = 0; i < job->n; i++)
+        if (!job->tmp[i].pix) job->tmp[i].fail = 1;
     PostMessageW(g_hwnd, WM_LOADDONE, 0, (LPARAM)job);
     return 0;
 }
@@ -1454,6 +1483,7 @@ typedef struct {
     int ok, fail;
     int renamed;                /* 因同名而自动改名的文件数 */
     int canceled;               /* 用户取消 */
+    wchar_t (*names)[MAX_PATH]; /* 预生成的输出路径 */
 } SaveJob;
 
 static int path_exists_w(const wchar_t *p)
@@ -1507,6 +1537,34 @@ static void unique_path(wchar_t *name, int cap, const wchar_t *folder,
     }
 }
 
+static int name_in_used(const wchar_t *name, wchar_t (*used)[MAX_PATH], int n)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (_wcsicmp(name, used[i]) == 0) return 1;
+    return 0;
+}
+
+/* 批量预生成唯一文件名: 同时避开磁盘已有文件和本批已占用的名字 */
+static void unique_path_among(wchar_t *name, int cap, const wchar_t *folder,
+                              const wchar_t *base, const wchar_t *ext,
+                              wchar_t (*used)[MAX_PATH], int nused,
+                              int *renamed)
+{
+    int n = 1;
+    for (;;) {
+        if (n == 1)
+            swprintf(name, (size_t)cap, L"%ls\\%ls.%ls", folder, base, ext);
+        else
+            swprintf(name, (size_t)cap, L"%ls\\%ls (%d).%ls",
+                     folder, base, n, ext);
+        if (!path_exists_w(name) && !name_in_used(name, used, nused)) break;
+        n++;
+        if (n > 9999) break;
+    }
+    if (n > 1) (*renamed)++;
+}
+
 /* 保存基名: 未处理/已还原沿用原文件名; 混淆/解混淆使用【操作】_年月日_时分秒 */
 static void save_base_name(const ImgItem *it, wchar_t *out, int cap)
 {
@@ -1525,23 +1583,81 @@ static void save_base_name(const ImgItem *it, wchar_t *out, int cap)
     }
 }
 
+/* 并行导出: 文件名先由主线程预生成, 各线程只负责编码/复制 */
+typedef struct {
+    SaveJob *job;
+    int i0, i1;
+} SaveThreadArgs;
+
+static DWORD WINAPI save_thread(LPVOID p)
+{
+    SaveThreadArgs *a = (SaveThreadArgs *)p;
+    SaveJob *job = a->job;
+    int i;
+    for (i = a->i0; i < a->i1; i++) {
+        if (g_cancel) {
+            InterlockedExchange((LONG *)&job->canceled, 1);
+            break;
+        }
+        if (save_image_file(job->names[i], &g_imgs[i], job->jpg))
+            InterlockedIncrement((LONG *)&job->ok);
+        else
+            InterlockedIncrement((LONG *)&job->fail);
+        InterlockedIncrement(&g_prog_done);
+    }
+    return 0;
+}
+
 /* 后台线程只读 g_imgs[i].{path,w,h,pix}; 导出期间 ui_busy() 保证这些字段不变 */
 static DWORD WINAPI save_worker(LPVOID p)
 {
     SaveJob *job = (SaveJob *)p;
-    int i;
-    for (i = 0; i < job->n; i++) {
-        wchar_t base[MAX_PATH], name[MAX_PATH], first[MAX_PATH];
-        const wchar_t *ext = job->jpg ? L"jpg" : L"png";
-        if (g_cancel) { job->canceled = 1; break; }
-        save_base_name(&g_imgs[i], base, MAX_PATH);
-        swprintf(first, MAX_PATH, L"%ls\\%ls.%ls", job->folder, base, ext);
-        unique_path(name, MAX_PATH, job->folder, base, ext);
-        if (wcscmp(name, first) != 0) job->renamed++;
-        if (save_image_file(name, &g_imgs[i], job->jpg)) job->ok++;
-        else job->fail++;
-        InterlockedIncrement(&g_prog_done);
+    const wchar_t *ext = job->jpg ? L"jpg" : L"png";
+    HANDLE th[256];
+    SaveThreadArgs args[256];
+    int i, T, base, rem, pos, planned = 0;
+
+    job->names = (wchar_t (*)[MAX_PATH])calloc((size_t)job->n,
+                                               MAX_PATH * sizeof(wchar_t));
+    if (!job->names) {
+        job->fail = job->n;
+        PostMessageW(g_hwnd, WM_SAVEDONE, 0, (LPARAM)job);
+        return 0;
     }
+    /* 先串行生成唯一文件名, 避免多线程同时抢同一个名字 */
+    for (i = 0; i < job->n; i++) {
+        wchar_t base[MAX_PATH], name[MAX_PATH];
+        if (g_cancel) {
+            InterlockedExchange((LONG *)&job->canceled, 1);
+            break;
+        }
+        save_base_name(&g_imgs[i], base, MAX_PATH);
+        unique_path_among(name, MAX_PATH, job->folder, base, ext,
+                          job->names, planned, &job->renamed);
+        wcscpy(job->names[i], name);
+        planned++;
+    }
+    if (planned > 0) {
+        T = thread_count();
+        if (T > planned) T = planned;
+        if (T < 1) T = 1;
+        if (T > 256) T = 256;
+        base = planned / T;
+        rem = planned % T;
+        pos = 0;
+        for (i = 0; i < T; i++) {
+            int cnt = base + (i < rem ? 1 : 0);
+            args[i].job = job;
+            args[i].i0 = pos;
+            args[i].i1 = pos + cnt;
+            pos += cnt;
+            th[i] = CreateThread(NULL, 0, save_thread, &args[i], 0, NULL);
+            if (!th[i]) save_thread(&args[i]);
+        }
+        for (i = 0; i < T; i++) if (th[i]) WaitForSingleObject(th[i], INFINITE);
+        for (i = 0; i < T; i++) if (th[i]) CloseHandle(th[i]);
+    }
+    if (g_cancel) InterlockedExchange(&g_prog_canceled, 1);
     PostMessageW(g_hwnd, WM_SAVEDONE, 0, (LPARAM)job);
     return 0;
 }
@@ -1656,7 +1772,8 @@ static void show_about(HWND hwnd)
         L"关于\n"
         L"GitHub作者:MadLife77\n\n"
         L"本软件免费！\n"
-        L"番茄图片混淆(C语言版)\n\n"
+        L"番茄图片混淆(C语言版)\n"
+        L"版本: " APP_VERSION "\n\n"
         L"空间曲线混淆使用 jpg 为保存格式以大幅减小图片大小，其他混淆 png 格式不变。\n\n"
         L"使用帮助：\n"
         L"1. 有多张图片时可点击底部缩略图切换图片；缩略图较多时可按住缩略图栏左右滑动，"
@@ -1670,7 +1787,7 @@ static void show_about(HWND hwnd)
         L"PE1/PE2 模式的密钥须为 0~1 之间的小数\n"
         L"7. 右上角「线程」可选择处理图片时使用的线程数（全部/一半/单线程），"
         L"批量处理多张图片时生效；处理/载入/导出中按 Esc 可取消\n"
-        L"8. 效果预览：鼠标移到预览区，滚轮上下滚动可放大/缩小（20%~800%）；"
+        L"8. 效果预览：鼠标移到预览区，滚轮上下滚动可放大/缩小（20%~800%，状态行显示实际像素比例）；"
         L"顶栏「兼容 JPEG」可切换 baseline 编码，增强旧软件兼容性\n"
         L"9. 命令行用法: xiaofanqie.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]\n\n"
         L"算法来自于网络，仅限于技术学习使用",
@@ -2258,7 +2375,14 @@ static void preview_layout(const ImgItem *it, const RECT *area,
     *dh = (int)(it->h * s); if (*dh < 1) *dh = 1;
 
     if (*dw <= aw) {
-        *ox = area->left + (aw - *dw) / 2;
+        if (g_zoom > 1.0) {
+            int px = g_zoom_pan_x;
+            if (px < 0) px = 0;
+            if (px > aw - *dw) px = aw - *dw;
+            *ox = area->left + px;
+        } else {
+            *ox = area->left + (aw - *dw) / 2;
+        }
     } else {
         int px = g_zoom_pan_x;
         if (px > 0) px = 0;
@@ -2266,7 +2390,14 @@ static void preview_layout(const ImgItem *it, const RECT *area,
         *ox = area->left + px;
     }
     if (*dh <= ah) {
-        *oy = area->top + (ah - *dh) / 2;
+        if (g_zoom > 1.0) {
+            int py = g_zoom_pan_y;
+            if (py < 0) py = 0;
+            if (py > ah - *dh) py = ah - *dh;
+            *oy = area->top + py;
+        } else {
+            *oy = area->top + (ah - *dh) / 2;
+        }
     } else {
         int py = g_zoom_pan_y;
         if (py > 0) py = 0;
@@ -2274,6 +2405,73 @@ static void preview_layout(const ImgItem *it, const RECT *area,
         *oy = area->top + py;
     }
     if (scale) *scale = s;
+}
+
+/* 预览区滚轮缩放; 返回 1 表示已处理 (光标在预览区内) */
+static int preview_wheel(HWND hwnd, WPARAM wp, LPARAM lp)
+{
+    POINT pt;
+    RECT outer, inner;
+    int delta = (int)(short)HIWORD(wp);
+    ImgItem *it;
+    int aw, ah, dw, dh, ox, oy, ndw, ndh;
+    double s, fit, nz, ns, ax, ay, ix, iy, nox, noy;
+
+    pt.x = (int)(short)LOWORD(lp);
+    pt.y = (int)(short)HIWORD(lp);
+    ScreenToClient(hwnd, &pt);
+    preview_rects(hwnd, &outer, &inner);
+    if (!PtInRect(&outer, pt)) return 0;
+    if (g_cur < 0 || ui_busy() || delta == 0) return 1;
+    it = &g_imgs[g_cur];
+    aw = inner.right - inner.left;
+    ah = inner.bottom - inner.top;
+    if (it->w <= 0 || it->h <= 0 || aw <= 0 || ah <= 0) return 1;
+    if (g_zoom_img != g_cur) {
+        g_zoom = 1.0;
+        g_zoom_pan_x = g_zoom_pan_y = 0;
+        g_zoom_img = g_cur;
+    }
+    preview_layout(it, &inner, &ox, &oy, &dw, &dh, &s);
+    ax = pt.x - inner.left;
+    ay = pt.y - inner.top;
+    ix = (ax - (ox - inner.left)) / s;
+    iy = (ay - (oy - inner.top)) / s;
+    if (ix < 0) ix = 0;
+    if (ix > it->w) ix = it->w;
+    if (iy < 0) iy = 0;
+    if (iy > it->h) iy = it->h;
+
+    nz = g_zoom * pow(1.25, (double)delta / 120.0);
+    if (nz < ZOOM_MIN) nz = ZOOM_MIN;
+    if (nz > ZOOM_MAX) nz = ZOOM_MAX;
+    if (fabs(nz - g_zoom) < 1e-9) return 1;
+
+    fit = s / g_zoom;
+    g_zoom = nz;
+    ns = fit * nz;
+    ndw = (int)(it->w * ns); if (ndw < 1) ndw = 1;
+    ndh = (int)(it->h * ns); if (ndh < 1) ndh = 1;
+    nox = ax - ix * ns;
+    if (ndw <= aw) {
+        if (nox < 0) nox = 0;
+        if (nox > aw - ndw) nox = aw - ndw;
+    } else {
+        if (nox > 0) nox = 0;
+        if (nox < aw - ndw) nox = aw - ndw;
+    }
+    g_zoom_pan_x = (int)nox;
+    noy = ay - iy * ns;
+    if (ndh <= ah) {
+        if (noy < 0) noy = 0;
+        if (noy > ah - ndh) noy = ah - ndh;
+    } else {
+        if (noy > 0) noy = 0;
+        if (noy < ah - ndh) noy = ah - ndh;
+    }
+    g_zoom_pan_y = (int)noy;
+    InvalidateRect(hwnd, NULL, FALSE);   /* 同时刷新状态行的缩放百分比 */
+    return 1;
 }
 
 /* 把 it 的像素(与白色底混合 alpha)绘制到 area 内, 支持滚轮缩放 */
@@ -2463,11 +2661,32 @@ static void paint_all(HWND hwnd, HDC hdc, const RECT *rcPaint)
         else
             swprintf(line1, 160, L"已选择 %d 张图片", g_count);
         if (g_cur >= 0) {
-            if (fabs(g_zoom - 1.0) > 0.005)
-                swprintf(line2, 160, L"分辨率: %d x %d | 耗时: %lu ms | 缩放: %d%%",
-                         g_imgs[g_cur].w, g_imgs[g_cur].h, (unsigned long)g_last_ms,
-                         (int)(g_zoom * 100.0 + 0.5));
-            else
+            if (fabs(g_zoom - 1.0) > 0.005) {
+                RECT po, pi;
+                double actual = g_zoom;
+                preview_rects(hwnd, &po, &pi);
+                if (g_imgs[g_cur].w > 0 && g_imgs[g_cur].h > 0 &&
+                    pi.right > pi.left && pi.bottom > pi.top) {
+                    double fit = (double)(pi.right - pi.left) / g_imgs[g_cur].w;
+                    double fy = (double)(pi.bottom - pi.top) / g_imgs[g_cur].h;
+                    if (fy < fit) fit = fy;
+                    if (fit > 1.0) fit = 1.0;
+                    actual = fit * g_zoom;
+                }
+                if (fabs(actual - g_zoom) > 0.005)
+                    swprintf(line2, 160,
+                             L"分辨率: %d x %d | 耗时: %lu ms | 缩放: %d%%（实际 %d%%）",
+                             g_imgs[g_cur].w, g_imgs[g_cur].h,
+                             (unsigned long)g_last_ms,
+                             (int)(g_zoom * 100.0 + 0.5),
+                             (int)(actual * 100.0 + 0.5));
+                else
+                    swprintf(line2, 160,
+                             L"分辨率: %d x %d | 耗时: %lu ms | 缩放: %d%%",
+                             g_imgs[g_cur].w, g_imgs[g_cur].h,
+                             (unsigned long)g_last_ms,
+                             (int)(g_zoom * 100.0 + 0.5));
+            } else
                 swprintf(line2, 160, L"分辨率: %d x %d | 耗时: %lu ms",
                          g_imgs[g_cur].w, g_imgs[g_cur].h, (unsigned long)g_last_ms);
         } else
@@ -2879,76 +3098,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         break;
-    case WM_MOUSEWHEEL: {
-        /* 预览区滚轮缩放: 以鼠标位置为锚点, 范围 20%~800% */
-        POINT pt;
-        RECT outer, inner;
-        int delta = (int)(short)HIWORD(wp);
-
-        if (g_cur < 0 || ui_busy() || delta == 0) break;
-        pt.x = (int)(short)LOWORD(lp);
-        pt.y = (int)(short)HIWORD(lp);
-        ScreenToClient(hwnd, &pt);
-        preview_rects(hwnd, &outer, &inner);
-        if (!PtInRect(&outer, pt)) break;
-        {
-            ImgItem *it = &g_imgs[g_cur];
-            int aw = inner.right - inner.left, ah = inner.bottom - inner.top;
-            int dw, dh, ox, oy, ndw, ndh;
-            double s, fit, nz, ns, ax, ay, ix, iy, nox, noy;
-
-            if (it->w <= 0 || it->h <= 0 || aw <= 0 || ah <= 0) break;
-            if (g_zoom_img != g_cur) {
-                g_zoom = 1.0;
-                g_zoom_pan_x = g_zoom_pan_y = 0;
-                g_zoom_img = g_cur;
-            }
-            preview_layout(it, &inner, &ox, &oy, &dw, &dh, &s);
-            ax = pt.x - inner.left;
-            ay = pt.y - inner.top;
-            ix = (ax - (ox - inner.left)) / s;
-            iy = (ay - (oy - inner.top)) / s;
-            if (ix < 0) ix = 0;
-            if (ix > it->w) ix = it->w;
-            if (iy < 0) iy = 0;
-            if (iy > it->h) iy = it->h;
-
-            nz = g_zoom * pow(1.25, (double)delta / 120.0);
-            if (nz < ZOOM_MIN) nz = ZOOM_MIN;
-            if (nz > ZOOM_MAX) nz = ZOOM_MAX;
-            if (fabs(nz - g_zoom) < 1e-9) return 0;
-
-            fit = s / g_zoom;
-            g_zoom = nz;
-            ns = fit * nz;
-            ndw = (int)(it->w * ns); if (ndw < 1) ndw = 1;
-            ndh = (int)(it->h * ns); if (ndh < 1) ndh = 1;
-            if (ndw <= aw) {
-                g_zoom_pan_x = (aw - ndw) / 2;
-            } else {
-                nox = ax - ix * ns;
-                if (nox > 0) nox = 0;
-                if (nox < aw - ndw) nox = aw - ndw;
-                g_zoom_pan_x = (int)nox;
-            }
-            if (ndh <= ah) {
-                g_zoom_pan_y = (ah - ndh) / 2;
-            } else {
-                noy = ay - iy * ns;
-                if (noy > 0) noy = 0;
-                if (noy < ah - ndh) noy = ah - ndh;
-                g_zoom_pan_y = (int)noy;
-            }
-            InvalidateRect(hwnd, NULL, FALSE);   /* 同时刷新状态行的缩放百分比 */
-        }
-        return 0;
-    }
+    case WM_MOUSEWHEEL:
+        if (preview_wheel(hwnd, wp, lp)) return 0;
+        break;
     case WM_CAPTURECHANGED:
         g_dragging = 0;
         break;
+    case WM_DPICHANGED: {
+        RECT *prc = (RECT *)lp;
+        g_dpi = HIWORD(wp);
+        SetWindowPos(hwnd, NULL, prc->left, prc->top,
+                     prc->right - prc->left, prc->bottom - prc->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
     case WM_GETMINMAXINFO: {
         MINMAXINFO *m = (MINMAXINFO *)lp;
-        RECT r = { 0, 0, MIN_CLIENT_W, MIN_CLIENT_H };
+        RECT r = { 0, 0, MIN_CLIENT_W * (int)g_dpi / 96,
+                        MIN_CLIENT_H * (int)g_dpi / 96 };
         AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
         m->ptMinTrackSize.x = r.right - r.left;
         m->ptMinTrackSize.y = r.bottom - r.top;
@@ -3057,6 +3224,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
             }
             show_toast(msg, canceled ? 1 : (job->fail > 0));
+            free(job->names);
             free(job);
         }
         g_prog_state = 2;   /* 状态行显示“导出完成: n/N[, 导出失败 f 张]” */
@@ -3328,13 +3496,31 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdline, int show)
     }
 
     CoInitialize(NULL);
-    SetProcessDPIAware();
+    {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        typedef BOOL (WINAPI *SetDpiCtxFn)(HANDLE);
+        typedef UINT (WINAPI *GetDpiFn)(void);
+        SetDpiCtxFn setctx = (SetDpiCtxFn)(void *)GetProcAddress(
+            u32, "SetProcessDpiAwarenessContext");
+        GetDpiFn getdpi = (GetDpiFn)(void *)GetProcAddress(u32, "GetDpiForSystem");
+        if (setctx) setctx((HANDLE)(LONG_PTR)-4);   /* PER_MONITOR_AWARE_V2 */
+        else SetProcessDPIAware();
+        if (getdpi) g_dpi = getdpi();
+        else {
+            HDC dc = GetDC(NULL);
+            g_dpi = (UINT)GetDeviceCaps(dc, LOGPIXELSX);
+            ReleaseDC(NULL, dc);
+        }
+        if (g_dpi < 72 || g_dpi > 480) g_dpi = 96;
+    }
     {
         WNDCLASSEXW wc;
         HWND hwnd;
         MSG msg;
         RECT r;
-        int w = CLIENT_W, h = CLIENT_H;
+        int basew = (int)((double)CLIENT_W * g_dpi / 96.0 + 0.5);
+        int baseh = (int)((double)CLIENT_H * g_dpi / 96.0 + 0.5);
+        int w = basew, h = baseh;
 
         /* 小屏幕/低分辨率: 按工作区等比缩小初始窗口, 避免底部按钮跑到屏幕外 */
         {
@@ -3343,12 +3529,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdline, int show)
                 int availw = wa.right - wa.left - 40;
                 int availh = wa.bottom - wa.top - 40;
                 double s = 1.0;
-                if (availw > 0 && (double)w * s > availw) s = (double)availw / w;
+                if (availw > 0 && (double)w > availw) s = (double)availw / w;
                 if (availh > 0 && (double)h * s > availh) s = (double)availh / h;
                 if (s < (double)MIN_CLIENT_W / CLIENT_W)
                     s = (double)MIN_CLIENT_W / CLIENT_W;
-                w = (int)(CLIENT_W * s + 0.5);
-                h = (int)(CLIENT_H * s + 0.5);
+                w = (int)(basew * s + 0.5);
+                h = (int)(baseh * s + 0.5);
             }
         }
 
@@ -3369,7 +3555,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdline, int show)
         r.left = 0; r.top = 0; r.right = w; r.bottom = h;
         AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
 
-        hwnd = CreateWindowExW(0, L"FqtWindow", L"番茄图片混淆(C语言版)",
+        hwnd = CreateWindowExW(0, L"FqtWindow", L"番茄图片混淆(C语言版) v" APP_VERSION,
                    WS_OVERLAPPEDWINDOW,
                    CW_USEDEFAULT, CW_USEDEFAULT,
                    r.right - r.left, r.bottom - r.top,
@@ -3390,6 +3576,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdline, int show)
         if (argv) LocalFree(argv);
 
         while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+            /* 滚轮在预览区时直接缩放, 不受焦点控件影响 */
+            if (msg.message == WM_MOUSEWHEEL &&
+                preview_wheel(g_hwnd, msg.wParam, msg.lParam))
+                continue;
             /* 处理/载入/导出中按 Esc 取消 */
             if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && ui_busy()) {
                 InterlockedExchange(&g_cancel, 1);

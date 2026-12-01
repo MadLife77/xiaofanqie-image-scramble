@@ -1,3 +1,35 @@
 // 番茄图片混淆(C语言版) 资源脚本
 // GitHub作者:MadLife77
+#pragma code_page(65001)
 101 ICON "app.ico"
+
+1 VERSIONINFO
+FILEVERSION 3,0,0,0
+PRODUCTVERSION 3,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "MadLife77"
+            VALUE "FileDescription", "番茄图片混淆(C语言版)"
+            VALUE "FileVersion", "3.0.0"
+            VALUE "InternalName", "xiaofanqie"
+            VALUE "OriginalFilename", "xiaofanqie.exe"
+            VALUE "ProductName", "番茄图片混淆"
+            VALUE "ProductVersion", "3.0.0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 MadLife77"
+            VALUE "Comments", "GitHub作者:MadLife77"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
+
