@@ -530,7 +530,9 @@ static int write_png_w(const wchar_t *path, int w, int h, const void *pix)
     int ok;
     if (!f) return 0;
     ok = stbi_write_png_to_func(file_write_cb, f, w, h, 4, pix, w * 4);
-    fclose(f);
+    if (ok && ferror(f)) ok = 0;          /* 回调里的 fwrite 失败不会反馈给 stb */
+    if (fclose(f) != 0) ok = 0;           /* 关闭时刷盘失败 (如磁盘满) */
+    if (!ok) _wremove(path);              /* 删除可能被截断的残留文件 */
     return ok;
 }
 
@@ -562,7 +564,9 @@ static int write_jpg_w(const wchar_t *path, int w, int h, const void *pix)
     f = _wfopen(path, L"wb");
     if (!f) { free(rgb); return 0; }
     ok = stbi_write_jpg_to_func(file_write_cb, f, w, h, 3, rgb, 95);
-    fclose(f);
+    if (ok && ferror(f)) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) _wremove(path);
     free(rgb);
     return ok;
 }
@@ -936,7 +940,13 @@ typedef struct {
     int jpg;
     wchar_t folder[MAX_PATH];
     int ok, fail;
+    int renamed;                /* 因同名而自动改名的文件数 */
 } SaveJob;
+
+static int path_exists_w(const wchar_t *p)
+{
+    return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
+}
 
 /* 后台线程只读 g_imgs[i].{path,w,h,pix}; 导出期间 ui_busy() 保证这些字段不变 */
 static DWORD WINAPI save_worker(LPVOID p)
@@ -945,9 +955,19 @@ static DWORD WINAPI save_worker(LPVOID p)
     int i;
     for (i = 0; i < job->n; i++) {
         wchar_t stem[MAX_PATH], name[MAX_PATH];
+        const wchar_t *ext = job->jpg ? L"jpg" : L"png";
         file_stem(g_imgs[i].path, stem, MAX_PATH);
-        swprintf(name, MAX_PATH, L"%ls\\%ls_%d.%ls",
-                 job->folder, stem, i, job->jpg ? L"jpg" : L"png");
+        swprintf(name, MAX_PATH, L"%ls\\%ls_%d.%ls", job->folder, stem, i, ext);
+        if (path_exists_w(name)) {
+            /* 不覆盖已有文件: 依次尝试 "名字_序号 (2).ext" 直到不冲突 */
+            int n = 2;
+            do {
+                swprintf(name, MAX_PATH, L"%ls\\%ls_%d (%d).%ls",
+                         job->folder, stem, i, n, ext);
+                n++;
+            } while (path_exists_w(name) && n <= 9999);
+            job->renamed++;
+        }
         if (save_image_file(name, &g_imgs[i], job->jpg)) job->ok++;
         else job->fail++;
         InterlockedIncrement(&g_prog_done);
@@ -2103,14 +2123,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SaveJob *job = (SaveJob *)lp;
         KillTimer(hwnd, TIMER_PROG);
         if (job) {
-            wchar_t msg[MAX_PATH + 96];
+            wchar_t msg[MAX_PATH + 192];
             g_prog_fail = job->fail;
-            if (job->fail > 0)
-                swprintf(msg, MAX_PATH + 96,
+            if (job->fail > 0 && job->renamed > 0)
+                swprintf(msg, MAX_PATH + 192,
+                         L"已保存 %d / %d 张到:\n%ls\n(%d 张保存失败，%d 个同名文件已自动重命名)",
+                         job->ok, job->n, job->folder, job->fail, job->renamed);
+            else if (job->fail > 0)
+                swprintf(msg, MAX_PATH + 192,
                          L"已保存 %d / %d 张到:\n%ls\n(%d 张保存失败)",
                          job->ok, job->n, job->folder, job->fail);
+            else if (job->renamed > 0)
+                swprintf(msg, MAX_PATH + 192,
+                         L"已保存 %d / %d 张到:\n%ls\n(%d 个同名文件已自动重命名)",
+                         job->ok, job->n, job->folder, job->renamed);
             else
-                swprintf(msg, MAX_PATH + 96, L"已保存 %d / %d 张到:\n%ls",
+                swprintf(msg, MAX_PATH + 192, L"已保存 %d / %d 张到:\n%ls",
                          job->ok, job->n, job->folder);
             MessageBoxW(hwnd, msg, L"存本图·全部", MB_ICONINFORMATION | MB_OK);
             free(job);
