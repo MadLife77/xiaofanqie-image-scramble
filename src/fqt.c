@@ -536,11 +536,34 @@ static int write_png_w(const wchar_t *path, int w, int h, const void *pix)
 
 static int write_jpg_w(const wchar_t *path, int w, int h, const void *pix)
 {
-    FILE *f = _wfopen(path, L"wb");
+    FILE *f;
     int ok;
-    if (!f) return 0;
-    ok = stbi_write_jpg_to_func(file_write_cb, f, w, h, 4, pix, 95);
+    unsigned char *rgb;
+    const unsigned char *s = (const unsigned char *)pix;
+    size_t n, i;
+
+    if (w <= 0 || h <= 0) return 0;
+    n = (size_t)w * h;
+    rgb = (unsigned char *)malloc(n * 3);
+    if (!rgb) return 0;
+    /* JPEG 不支持 alpha: 先把 RGBA 合成到白底, 与界面预览一致, 避免透明区变黑 */
+    for (i = 0; i < n; i++) {
+        unsigned a = s[i * 4 + 3];
+        if (a == 255) {
+            rgb[i * 3]     = s[i * 4];
+            rgb[i * 3 + 1] = s[i * 4 + 1];
+            rgb[i * 3 + 2] = s[i * 4 + 2];
+        } else {
+            rgb[i * 3]     = (unsigned char)((s[i * 4]     * a + 255u * (255u - a)) / 255u);
+            rgb[i * 3 + 1] = (unsigned char)((s[i * 4 + 1] * a + 255u * (255u - a)) / 255u);
+            rgb[i * 3 + 2] = (unsigned char)((s[i * 4 + 2] * a + 255u * (255u - a)) / 255u);
+        }
+    }
+    f = _wfopen(path, L"wb");
+    if (!f) { free(rgb); return 0; }
+    ok = stbi_write_jpg_to_func(file_write_cb, f, w, h, 3, rgb, 95);
     fclose(f);
+    free(rgb);
     return ok;
 }
 
@@ -1424,12 +1447,35 @@ static void op_save(int all)
         ofn.lpstrDefExt = jpg ? L"jpg" : L"png";
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
         if (!GetSaveFileNameW(&ofn)) return;
-        if (save_image_file(name, &g_imgs[g_cur], jpg)) {
-            wchar_t msg[MAX_PATH + 32];
-            swprintf(msg, MAX_PATH + 32, L"已保存:\n%ls", name);
-            MessageBoxW(g_hwnd, msg, L"存本图", MB_ICONINFORMATION | MB_OK);
-        } else {
-            MessageBoxW(g_hwnd, L"保存失败", L"存本图", MB_ICONERROR | MB_OK);
+        {
+            /* 保存格式跟随扩展名: .png 存 PNG, .jpg/.jpeg 存 JPG; 其他扩展名
+               改用当前模式的默认格式并同步后缀, 避免"内容与后缀不一致" */
+            int fmt_jpg = jpg;
+            const wchar_t *dot = wcsrchr(name, L'.');
+            const wchar_t *bs = wcsrchr(name, L'\\');
+            wchar_t base[MAX_PATH];
+            if (dot && (!bs || dot > bs)) {
+                if (_wcsicmp(dot, L".png") == 0) fmt_jpg = 0;
+                else if (_wcsicmp(dot, L".jpg") == 0 || _wcsicmp(dot, L".jpeg") == 0) fmt_jpg = 1;
+                else {
+                    size_t keep = (size_t)(dot - name);
+                    if (keep >= MAX_PATH - 8) keep = MAX_PATH - 8;
+                    wcsncpy(base, name, keep);
+                    base[keep] = 0;
+                    swprintf(name, MAX_PATH, L"%ls.%ls", base, fmt_jpg ? L"jpg" : L"png");
+                }
+            } else {
+                wcsncpy(base, name, MAX_PATH - 1);
+                base[MAX_PATH - 1] = 0;
+                swprintf(name, MAX_PATH, L"%ls.%ls", base, fmt_jpg ? L"jpg" : L"png");
+            }
+            if (save_image_file(name, &g_imgs[g_cur], fmt_jpg)) {
+                wchar_t msg[MAX_PATH + 32];
+                swprintf(msg, MAX_PATH + 32, L"已保存:\n%ls", name);
+                MessageBoxW(g_hwnd, msg, L"存本图", MB_ICONINFORMATION | MB_OK);
+            } else {
+                MessageBoxW(g_hwnd, L"保存失败", L"存本图", MB_ICONERROR | MB_OK);
+            }
         }
     }
 }
