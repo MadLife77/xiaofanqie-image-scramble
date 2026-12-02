@@ -949,7 +949,7 @@ static HBITMAP g_buf_bmp = NULL;
 static HGDIOBJ g_buf_old = NULL;   /* 创建后备位图前 DC 中的原始位图, 删除前需换回 */
 static int g_buf_w = 0, g_buf_h = 0;
 static int g_cpu = 1;        /* 逻辑处理器数 */
-static int g_tc = 0;         /* 线程选择: 0=全部 1=一半 2=单线程 */
+static int g_tc = 1;         /* 线程选择: 0=全部 1=一半(默认) 2=单线程 */
 
 /* 缩略图栏拖动状态 */
 static int g_dragging = 0, g_drag_moved = 0;
@@ -995,6 +995,32 @@ static void save_use_default_path(void)
     if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_APP_KEY, 0, NULL, 0,
                         KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
         RegSetValueExW(k, L"DefaultSavePath", 0, REG_DWORD,
+                       (const BYTE *)&v, sizeof(v));
+        RegCloseKey(k);
+    }
+}
+
+/* “线程”选择: 0=全部 1=一半(默认) 2=单线程, 记忆到注册表 */
+static void load_thread_mode(void)
+{
+    HKEY k;
+    DWORD v = 1, sz = sizeof(v), type = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_APP_KEY, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(k, L"ThreadMode", NULL, &type,
+                             (BYTE *)&v, &sz) == ERROR_SUCCESS &&
+            type == REG_DWORD && v <= 2)
+            g_tc = (int)v;
+        RegCloseKey(k);
+    }
+}
+
+static void save_thread_mode(void)
+{
+    HKEY k;
+    DWORD v = (DWORD)g_tc;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_APP_KEY, 0, NULL, 0,
+                        KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        RegSetValueExW(k, L"ThreadMode", 0, REG_DWORD,
                        (const BYTE *)&v, sizeof(v));
         RegCloseKey(k);
     }
@@ -1786,7 +1812,7 @@ static void show_about(HWND hwnd)
         L"6. 除空间曲线混淆外，其余模式共用「密钥」框（默认 0.666，须用相同密钥还原）；"
         L"PE1/PE2 模式的密钥须为 0~1 之间的小数\n"
         L"7. 右上角「线程」可选择处理图片时使用的线程数（全部/一半/单线程），"
-        L"批量处理多张图片时生效；处理/载入/导出中按 Esc 可取消\n"
+        L"默认一半，选择重启后保持；处理/载入/导出中按 Esc 可取消\n"
         L"8. 效果预览：鼠标移到预览区，滚轮上下滚动可放大/缩小（20%~800%，状态行显示实际像素比例）；"
         L"顶栏「兼容 JPEG」可切换 baseline 编码，增强旧软件兼容性\n"
         L"9. 命令行用法: xiaofanqie.exe <输入> <输出> <模式> [密钥] [参数] [reverse 0/1]\n\n"
@@ -1812,7 +1838,10 @@ static void show_thread_menu(HWND hwnd)
     ClientToScreen(hwnd, &pt);
     cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY,
                          pt.x, pt.y, 0, hwnd, NULL);
-    if (cmd >= 1 && cmd <= 3) g_tc = cmd - 1;
+    if (cmd >= 1 && cmd <= 3) {
+        g_tc = cmd - 1;
+        save_thread_mode();
+    }
     DestroyMenu(m);
 }
 
@@ -2961,6 +2990,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_hwnd = hwnd;
         load_use_default_path();   /* 恢复上次的“使用默认路径保存”开关 */
         load_jpeg_baseline();      /* 恢复“兼容 JPEG”(baseline) 开关 */
+        load_thread_mode();        /* 恢复上次选择的线程数 (默认一半) */
         recreate_fonts();
 
         g_combo = CreateWindowW(L"COMBOBOX", L"",
